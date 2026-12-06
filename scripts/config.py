@@ -19,6 +19,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "announce_code_blocks": True,
     "read_progress_updates": True,
     "floating_widget": True,
+    "widget_only_in_antigravity": True,
     "widget_x": None,
     "widget_y": None,
 }
@@ -72,6 +73,7 @@ def load_config() -> dict[str, Any]:
     cfg["announce_code_blocks"] = bool(cfg.get("announce_code_blocks", True))
     cfg["read_progress_updates"] = bool(cfg.get("read_progress_updates", True))
     cfg["floating_widget"] = bool(cfg.get("floating_widget", True))
+    cfg["widget_only_in_antigravity"] = bool(cfg.get("widget_only_in_antigravity", True))
     for coord_key in ("widget_x", "widget_y"):
         raw_val = cfg.get(coord_key)
         if raw_val is None:

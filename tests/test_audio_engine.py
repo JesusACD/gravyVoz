@@ -355,6 +355,75 @@ class TestAudioEngineAndTranscript(unittest.TestCase):
                 )
                 stop_mock.assert_called_once()
 
+    def test_floating_widget_antigravity_window_visibility_rules(self) -> None:
+        from floating_widget import is_antigravity_window, should_show_widget
+
+        self.assertTrue(is_antigravity_window("Antigravity.exe", "gravyVoz"))
+        self.assertTrue(is_antigravity_window("antigravity.exe", ""))
+        self.assertTrue(is_antigravity_window("electron.exe", "Antigravity - Workspace"))
+        self.assertFalse(is_antigravity_window("chrome.exe", "Antigravity docs"))
+        self.assertFalse(is_antigravity_window("Code.exe", "Antigravity"))
+
+        # Show when Antigravity is foreground
+        self.assertTrue(
+            should_show_widget(
+                only_in_antigravity=True,
+                fg_is_antigravity=True,
+                fg_is_self=False,
+                ag_still_visible=True,
+                is_dragging=False,
+            )
+        )
+        # Hide when switching to Chrome/other app
+        self.assertFalse(
+            should_show_widget(
+                only_in_antigravity=True,
+                fg_is_antigravity=False,
+                fg_is_self=False,
+                ag_still_visible=True,
+                is_dragging=False,
+            )
+        )
+        # Keep visible while clicking widget button if Antigravity isn't minimized
+        self.assertTrue(
+            should_show_widget(
+                only_in_antigravity=True,
+                fg_is_antigravity=False,
+                fg_is_self=True,
+                ag_still_visible=True,
+                is_dragging=False,
+            )
+        )
+        # Hide if widget is focused but Antigravity was minimized
+        self.assertFalse(
+            should_show_widget(
+                only_in_antigravity=True,
+                fg_is_antigravity=False,
+                fg_is_self=True,
+                ag_still_visible=False,
+                is_dragging=False,
+            )
+        )
+        # Always show when dragging or when restriction is disabled
+        self.assertTrue(
+            should_show_widget(
+                only_in_antigravity=True,
+                fg_is_antigravity=False,
+                fg_is_self=False,
+                ag_still_visible=False,
+                is_dragging=True,
+            )
+        )
+        self.assertTrue(
+            should_show_widget(
+                only_in_antigravity=False,
+                fg_is_antigravity=False,
+                fg_is_self=False,
+                ag_still_visible=False,
+                is_dragging=False,
+            )
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

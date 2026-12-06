@@ -318,6 +318,7 @@ def gravyvoz_update_config(
     announce_code_blocks: bool | None = None,
     read_progress_updates: bool | None = None,
     floating_widget: bool | None = None,
+    widget_only_in_antigravity: bool | None = None,
 ) -> CallToolResult:
     cfg = load_config()
     if enabled is not None:
@@ -350,6 +351,8 @@ def gravyvoz_update_config(
         cfg["read_progress_updates"] = bool(read_progress_updates)
     if floating_widget is not None:
         cfg["floating_widget"] = bool(floating_widget)
+    if widget_only_in_antigravity is not None:
+        cfg["widget_only_in_antigravity"] = bool(widget_only_in_antigravity)
 
     save_config(cfg)
     if floating_widget is True:
@@ -420,6 +423,7 @@ def main() -> int:
         return 1
     finally:
         engine.stop_ipc_watcher()
+        close_floating_widget()
     return 0
 
 

@@ -86,7 +86,7 @@ Una píldora compacta, semitransparente y arrastrable (`always-on-top`) flota so
 | 🔴 | **Auto-lectura desactivada** | Pulsa **`Auto OFF`** para reactivar |
 
 > [!TIP]
-> Arrastra desde **`⋮⋮ ●`** para moverlo a cualquier esquina de tu pantalla; **GravyVoz** recordará la posición automáticamente.
+> El botón flotante **aparece automáticamente solo cuando Antigravity está en primer plano** y se oculta al cambiar a otra aplicación (puedes desactivar esta opción en el panel si prefieres verlo siempre). Arrástralo desde **`⋮⋮ ●`** para moverlo; **GravyVoz** recordará la posición automáticamente.
 
 ---
 

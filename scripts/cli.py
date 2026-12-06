@@ -96,6 +96,7 @@ def _cmd_status(_: argparse.Namespace) -> int:
         "announce_code_blocks": cfg["announce_code_blocks"],
         "read_progress_updates": cfg["read_progress_updates"],
         "floating_widget": cfg["floating_widget"],
+        "widget_only_in_antigravity": cfg["widget_only_in_antigravity"],
         "playing": is_pid_running(),
         "mcp_server_running": is_mcp_server_running(),
         "widget_running": is_widget_running(),
@@ -204,6 +205,9 @@ def _cmd_config(args: argparse.Namespace) -> int:
     if args.floating_widget is not None:
         cfg["floating_widget"] = args.floating_widget
         changed = True
+    if args.only_in_antigravity is not None:
+        cfg["widget_only_in_antigravity"] = args.only_in_antigravity
+        changed = True
 
     if changed:
         save_config(cfg)
@@ -290,6 +294,7 @@ def main(argv: list[str] | None = None) -> int:
     cfg_p.add_argument("--announce-code", type=_parse_bool, default=None, help="Anunciar bloques de código (true/false)")
     cfg_p.add_argument("--progress-updates", type=_parse_bool, default=None, help="Leer avances intermedios (true/false)")
     cfg_p.add_argument("--floating-widget", type=_parse_bool, default=None, help="Mostrar botón flotante siempre visible (true/false)")
+    cfg_p.add_argument("--only-in-antigravity", type=_parse_bool, default=None, help="Mostrar el botón flotante solo cuando Antigravity está activo (true/false)")
     cfg_p.set_defaults(func=_cmd_config)
 
     widget_p = sub.add_parser("widget", help="Muestra, oculta o alterna el botón flotante de GravyVoz")

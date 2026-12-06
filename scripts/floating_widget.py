@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import atexit
 import ctypes
+from ctypes import wintypes
 import json
 import os
 import sys
@@ -26,10 +27,110 @@ from process_ctl import (
 )
 from transcript import extract_last_assistant_reply, list_assistant_messages
 
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+
+
+def is_antigravity_window(exe_name: str, title: str) -> bool:
+    exe_low = (exe_name or "").strip().lower()
+    title_low = (title or "").strip().lower()
+    if "antigravity" in exe_low:
+        return True
+    if exe_low in ("electron.exe", "") and "antigravity" in title_low:
+        return True
+    return False
+
+
+def should_show_widget(
+    *,
+    only_in_antigravity: bool,
+    fg_is_antigravity: bool,
+    fg_is_self: bool,
+    ag_still_visible: bool,
+    is_dragging: bool,
+) -> bool:
+    if not only_in_antigravity or is_dragging:
+        return True
+    if fg_is_antigravity:
+        return True
+    if fg_is_self and ag_still_visible:
+        return True
+    return False
+
 
 def _enable_dpi_awareness() -> None:
     try:
         ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        pass
+
+
+def get_foreground_window_info() -> tuple[int, int, str, str]:
+    """Return (hwnd, pid, exe_basename, window_title) for the active foreground window."""
+    try:
+        u32 = ctypes.windll.user32
+        k32 = ctypes.windll.kernel32
+        hwnd = int(u32.GetForegroundWindow() or 0)
+        if not hwnd:
+            return (0, 0, "", "")
+
+        pid_val = wintypes.DWORD(0)
+        u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid_val))
+        pid = int(pid_val.value)
+
+        title_buf = ctypes.create_unicode_buffer(512)
+        u32.GetWindowTextW(hwnd, title_buf, 512)
+        title = title_buf.value or ""
+
+        exe_name = ""
+        if pid > 0:
+            hproc = k32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+            if hproc:
+                try:
+                    exe_buf = ctypes.create_unicode_buffer(512)
+                    size = wintypes.DWORD(512)
+                    if k32.QueryFullProcessImageNameW(hproc, 0, exe_buf, ctypes.byref(size)):
+                        exe_name = Path(exe_buf.value).name
+                finally:
+                    k32.CloseHandle(hproc)
+
+        return (hwnd, pid, exe_name, title)
+    except Exception:
+        return (0, 0, "", "")
+
+
+def is_window_visible_and_not_minimized(hwnd: int) -> bool:
+    if not hwnd:
+        return False
+    try:
+        u32 = ctypes.windll.user32
+        return bool(
+            u32.IsWindow(hwnd)
+            and u32.IsWindowVisible(hwnd)
+            and not u32.IsIconic(hwnd)
+        )
+    except Exception:
+        return False
+
+
+def get_window_rect(hwnd: int) -> tuple[int, int, int, int] | None:
+    if not hwnd:
+        return None
+    try:
+        rect = wintypes.RECT()
+        if ctypes.windll.user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            return (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))
+    except Exception:
+        pass
+    return None
+
+
+def restore_focus_to_window(hwnd: int) -> None:
+    if not hwnd:
+        return
+    try:
+        u32 = ctypes.windll.user32
+        if is_window_visible_and_not_minimized(hwnd):
+            u32.SetForegroundWindow(hwnd)
     except Exception:
         pass
 
@@ -65,8 +166,13 @@ class GravyVozFloatingWidget:
         self.root.attributes("-alpha", 0.94)
         self.root.configure(bg="#2f3646")
 
+        self._my_pid = os.getpid()
         self._drag_origin_x = 0
         self._drag_origin_y = 0
+        self._dragging = False
+        self._visible = False
+        self._last_ag_hwnd = 0
+        self._last_dock_rect: tuple[int, int, int, int] | None = None
         self._pulse_phase = False
         self._caption_visible = False
         self._last_render_key: tuple[Any, ...] | None = None
@@ -201,6 +307,7 @@ class GravyVozFloatingWidget:
             drag_widget.bind("<ButtonRelease-1>", self._end_drag)
 
         self._apply_initial_position()
+        self.root.withdraw()
         self._poll()
 
     def _apply_initial_position(self) -> None:
@@ -222,7 +329,24 @@ class GravyVozFloatingWidget:
 
         self.root.geometry(f"+{x}+{y}")
 
+    def _dock_to_antigravity_rect(self, ag_hwnd: int) -> None:
+        rect = get_window_rect(ag_hwnd)
+        if rect is None or rect == self._last_dock_rect:
+            return
+        self._last_dock_rect = rect
+        left, top, right, bottom = rect
+        self.root.update_idletasks()
+        w = max(self.root.winfo_reqwidth(), self.root.winfo_width())
+        h = max(self.root.winfo_reqheight(), self.root.winfo_height())
+        screen_w = self.root.winfo_screenwidth()
+        screen_h = self.root.winfo_screenheight()
+
+        x = max(left + 8, min(screen_w - w - 8, right - w - 22))
+        y = max(top + 8, min(screen_h - h - 40, bottom - h - 76))
+        self.root.geometry(f"+{x}+{y}")
+
     def _start_drag(self, event: tk.Event[Any]) -> None:
+        self._dragging = True
         self._drag_origin_x = event.x_root - self.root.winfo_x()
         self._drag_origin_y = event.y_root - self.root.winfo_y()
 
@@ -232,6 +356,7 @@ class GravyVozFloatingWidget:
         self.root.geometry(f"+{x}+{y}")
 
     def _end_drag(self, _: tk.Event[Any]) -> None:
+        self._dragging = False
         self.root.update_idletasks()
         screen_w = self.root.winfo_screenwidth()
         screen_h = self.root.winfo_screenheight()
@@ -245,6 +370,10 @@ class GravyVozFloatingWidget:
         cfg["widget_x"] = x
         cfg["widget_y"] = y
         save_config(cfg)
+
+    def _restore_ag_focus(self) -> None:
+        if self._last_ag_hwnd:
+            self.root.after(40, lambda: restore_focus_to_window(self._last_ag_hwnd))
 
     def _play_latest_standalone(self) -> None:
         cfg = load_config()
@@ -283,10 +412,12 @@ class GravyVozFloatingWidget:
         else:
             if not send_mcp_command({"action": "play_latest"}):
                 self._play_latest_standalone()
+        self._restore_ag_focus()
 
     def _on_stop(self) -> None:
         send_mcp_command({"action": "stop"})
         stop_playback()
+        self._restore_ag_focus()
 
     def _on_toggle_auto(self) -> None:
         cfg = load_config()
@@ -296,19 +427,58 @@ class GravyVozFloatingWidget:
         if not new_val:
             send_mcp_command({"action": "stop"})
             stop_playback()
+        self._restore_ag_focus()
 
     def _on_toggle_engine(self) -> None:
         cfg = load_config()
         current = str(cfg.get("engine") or "piper")
         cfg["engine"] = "edge" if current == "piper" else "piper"
         save_config(cfg)
+        self._restore_ag_focus()
 
     def _on_close(self) -> None:
         self.root.destroy()
 
+    def _update_visibility(self, cfg: dict[str, Any]) -> None:
+        only_ag = bool(cfg.get("widget_only_in_antigravity", True))
+        fg_hwnd, fg_pid, exe_name, title = get_foreground_window_info()
+        fg_is_ag = is_antigravity_window(exe_name, title)
+        if fg_is_ag and fg_hwnd:
+            self._last_ag_hwnd = fg_hwnd
+
+        fg_is_self = fg_pid == self._my_pid and fg_pid > 0
+        ag_still_visible = is_window_visible_and_not_minimized(self._last_ag_hwnd)
+
+        visible_now = should_show_widget(
+            only_in_antigravity=only_ag,
+            fg_is_antigravity=fg_is_ag,
+            fg_is_self=fg_is_self,
+            ag_still_visible=ag_still_visible,
+            is_dragging=self._dragging,
+        )
+
+        if not visible_now:
+            if self._visible:
+                self.root.withdraw()
+                self._visible = False
+            return
+
+        if fg_is_ag and cfg.get("widget_x") is None and cfg.get("widget_y") is None:
+            self._dock_to_antigravity_rect(fg_hwnd)
+
+        if not self._visible:
+            self.root.deiconify()
+            self.root.attributes("-topmost", True)
+            self._visible = True
+
     def _poll(self) -> None:
         try:
             cfg = load_config()
+            self._update_visibility(cfg)
+            if not self._visible:
+                self.root.after(200, self._poll)
+                return
+
             live = _read_live_state()
             mcp_alive = is_mcp_server_running()
             standalone_playing = is_pid_running()
@@ -345,11 +515,17 @@ class GravyVozFloatingWidget:
                 self.dot.configure(fg=dot_color)
 
                 if status == "playing":
-                    self.btn_play_pause.configure(text="⏸ Pausar", bg="#16a34a", activebackground="#15803d")
+                    self.btn_play_pause.configure(
+                        text="⏸ Pausar", bg="#16a34a", activebackground="#15803d"
+                    )
                 elif status == "paused":
-                    self.btn_play_pause.configure(text="▶ Seguir", bg="#d97706", activebackground="#b45309")
+                    self.btn_play_pause.configure(
+                        text="▶ Seguir", bg="#d97706", activebackground="#b45309"
+                    )
                 else:
-                    self.btn_play_pause.configure(text="▶ Leer", bg="#2563eb", activebackground="#1d4ed8")
+                    self.btn_play_pause.configure(
+                        text="▶ Leer", bg="#2563eb", activebackground="#1d4ed8"
+                    )
 
                 if enabled:
                     self.btn_auto.configure(text="Auto ON", bg="#1e3a5f", fg="#93c5fd")
@@ -369,7 +545,7 @@ class GravyVozFloatingWidget:
         except Exception as exc:
             append_log(f"floating_widget poll error: {exc!r}")
 
-        self.root.after(250, self._poll)
+        self.root.after(200, self._poll)
 
     def run(self) -> None:
         self.root.mainloop()

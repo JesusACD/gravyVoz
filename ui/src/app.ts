@@ -33,6 +33,7 @@ interface GravyConfig {
   announce_code_blocks: boolean;
   read_progress_updates: boolean;
   floating_widget: boolean;
+  widget_only_in_antigravity: boolean;
 }
 
 interface CatalogVoice {
@@ -79,6 +80,7 @@ const el = {
   chkAnnounceCode: document.getElementById("chk-announce-code") as HTMLInputElement,
   chkProgressUpdates: document.getElementById("chk-progress-updates") as HTMLInputElement,
   chkFloatingWidget: document.getElementById("chk-floating-widget") as HTMLInputElement,
+  chkOnlyAntigravity: document.getElementById("chk-only-antigravity") as HTMLInputElement,
   customSpeakForm: document.getElementById("custom-speak-form") as HTMLFormElement,
   customSpeakInput: document.getElementById("custom-speak-input") as HTMLInputElement,
   btnRefresh: document.getElementById("btn-refresh") as HTMLButtonElement,
@@ -284,6 +286,7 @@ function renderSnapshot(snap: Snapshot): void {
   el.chkProgressUpdates.checked = Boolean(cfg.read_progress_updates);
   el.chkFloatingWidget.checked =
     snap.widget_running !== undefined ? Boolean(snap.widget_running) : Boolean(cfg.floating_widget);
+  el.chkOnlyAntigravity.checked = Boolean(cfg.widget_only_in_antigravity);
 
   if (document.activeElement !== el.speedRange) {
     el.speedRange.value = String(cfg.speed);
@@ -372,6 +375,10 @@ el.chkProgressUpdates.addEventListener("change", () => {
 
 el.chkFloatingWidget.addEventListener("change", () => {
   void updateConfig({ floating_widget: el.chkFloatingWidget.checked });
+});
+
+el.chkOnlyAntigravity.addEventListener("change", () => {
+  void updateConfig({ widget_only_in_antigravity: el.chkOnlyAntigravity.checked });
 });
 
 el.speedRange.addEventListener("input", () => {
