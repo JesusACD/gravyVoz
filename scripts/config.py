@@ -1,0 +1,100 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+from paths import CONFIG_FILE, PLUGIN_DATA, STATE_FILE
+
+VALID_ENGINES = ("piper", "edge")
+
+DEFAULT_CONFIG: dict[str, Any] = {
+    "enabled": True,
+    "engine": "piper",
+    "voice": "es_MX-claude-high",
+    "edge_voice": "es-MX-DaliaNeural",
+    "speed": 1.1,
+    "max_chars": 3500,
+    "interrupt_on_new_prompt": True,
+    "announce_code_blocks": True,
+    "read_progress_updates": True,
+    "floating_widget": True,
+    "widget_x": None,
+    "widget_y": None,
+}
+
+DEFAULT_STATE: dict[str, Any] = {
+    "last_conversation_id": "",
+    "last_spoken_step": -1,
+    "last_user_input": "",
+    "last_transcript_path": "",
+}
+
+
+def _load_json(path: Path, defaults: dict[str, Any]) -> dict[str, Any]:
+    merged = dict(defaults)
+    if not path.is_file():
+        return merged
+    try:
+        raw = path.read_text(encoding="utf-8")
+        data = json.loads(raw)
+        if isinstance(data, dict):
+            merged.update(data)
+    except (OSError, ValueError):
+        pass
+    return merged
+
+
+def _save_json(path: Path, data: dict[str, Any]) -> None:
+    PLUGIN_DATA.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    payload = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    tmp_path.write_text(payload, encoding="utf-8")
+    tmp_path.replace(path)
+
+
+def load_config() -> dict[str, Any]:
+    cfg = _load_json(CONFIG_FILE, DEFAULT_CONFIG)
+    cfg["enabled"] = bool(cfg.get("enabled", True))
+    engine = str(cfg.get("engine") or DEFAULT_CONFIG["engine"]).strip().lower()
+    cfg["engine"] = engine if engine in VALID_ENGINES else DEFAULT_CONFIG["engine"]
+    cfg["voice"] = str(cfg.get("voice") or DEFAULT_CONFIG["voice"])
+    cfg["edge_voice"] = str(cfg.get("edge_voice") or DEFAULT_CONFIG["edge_voice"])
+    try:
+        cfg["speed"] = max(0.5, min(2.5, float(cfg.get("speed", DEFAULT_CONFIG["speed"]))))
+    except (TypeError, ValueError):
+        cfg["speed"] = DEFAULT_CONFIG["speed"]
+    try:
+        cfg["max_chars"] = max(200, int(cfg.get("max_chars", DEFAULT_CONFIG["max_chars"])))
+    except (TypeError, ValueError):
+        cfg["max_chars"] = DEFAULT_CONFIG["max_chars"]
+    cfg["interrupt_on_new_prompt"] = bool(cfg.get("interrupt_on_new_prompt", True))
+    cfg["announce_code_blocks"] = bool(cfg.get("announce_code_blocks", True))
+    cfg["read_progress_updates"] = bool(cfg.get("read_progress_updates", True))
+    cfg["floating_widget"] = bool(cfg.get("floating_widget", True))
+    for coord_key in ("widget_x", "widget_y"):
+        raw_val = cfg.get(coord_key)
+        if raw_val is None:
+            cfg[coord_key] = None
+        else:
+            try:
+                cfg[coord_key] = int(raw_val)
+            except (TypeError, ValueError):
+                cfg[coord_key] = None
+    return cfg
+
+
+def save_config(cfg: dict[str, Any]) -> None:
+    clean = dict(DEFAULT_CONFIG)
+    clean.update(cfg)
+    _save_json(CONFIG_FILE, clean)
+
+
+def load_state() -> dict[str, Any]:
+    return _load_json(STATE_FILE, DEFAULT_STATE)
+
+
+def save_state(state: dict[str, Any]) -> None:
+    clean = dict(DEFAULT_STATE)
+    clean.update(state)
+    _save_json(STATE_FILE, clean)

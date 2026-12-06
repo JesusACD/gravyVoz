@@ -1,0 +1,9 @@
+.venv/
+models/
+data/
+ui/node_modules/
+__pycache__/
+*.pyc
+*.pyo
+*.log
+*.tmp

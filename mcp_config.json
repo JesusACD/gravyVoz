@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "gravyvoz": {
+      "command": "${PLUGIN_ROOT}/.venv/Scripts/python.exe",
+      "args": ["${PLUGIN_ROOT}/scripts/mcp_server.py"]
+    }
+  }
+}

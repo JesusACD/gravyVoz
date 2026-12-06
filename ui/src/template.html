@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>GravyVoz</title>
+  <style>/*__INLINE_CSS__*/</style>
+</head>
+<body>
+  <div id="app" class="gv-shell">
+    <header class="gv-header">
+      <div class="gv-brand">
+        <span class="gv-logo" aria-hidden="true">🔊</span>
+        <div>
+          <h1 class="gv-title">GravyVoz</h1>
+          <span id="status-badge" class="gv-badge gv-badge-idle">Listo</span>
+        </div>
+      </div>
+
+      <label class="gv-toggle" title="Activar o desactivar la lectura automática al terminar cada respuesta">
+        <input type="checkbox" id="auto-enabled" />
+        <span class="gv-toggle-track"><span class="gv-toggle-thumb"></span></span>
+        <span class="gv-toggle-label">Auto-lectura</span>
+      </label>
+    </header>
+
+    <section class="gv-card gv-player-card">
+      <div class="gv-now-top">
+        <span class="gv-section-label">Reproducción</span>
+        <span id="progress-label" class="gv-muted">0 / 0</span>
+      </div>
+
+      <p id="current-sentence" class="gv-sentence">
+        Pulsa Reproducir para escuchar la última respuesta del chat.
+      </p>
+
+      <div class="gv-progress-track" aria-hidden="true">
+        <div id="progress-bar" class="gv-progress-fill" style="width: 0%"></div>
+      </div>
+
+      <div class="gv-controls">
+        <button id="btn-prev" class="gv-btn gv-btn-ghost" title="Oración anterior">⏮</button>
+        <button id="btn-play-pause" class="gv-btn gv-btn-primary" title="Reproducir o Pausar">▶ Reproducir</button>
+        <button id="btn-next" class="gv-btn gv-btn-ghost" title="Siguiente oración">⏭</button>
+        <button id="btn-stop" class="gv-btn gv-btn-danger" title="Detener audio">⏹ Detener</button>
+      </div>
+    </section>
+
+    <section class="gv-card gv-settings-card">
+      <div class="gv-setting-row">
+        <span class="gv-label">Motor de voz</span>
+        <div class="gv-segmented" role="group" aria-label="Motor de voz">
+          <button type="button" id="btn-engine-piper" class="gv-seg-btn is-active" data-engine="piper">
+            ⚡ Piper (Local)
+          </button>
+          <button type="button" id="btn-engine-edge" class="gv-seg-btn" data-engine="edge">
+            🌐 Edge TTS (Neural)
+          </button>
+        </div>
+      </div>
+
+      <div class="gv-setting-row">
+        <label for="speed-range" class="gv-label">
+          Velocidad <strong id="speed-value">1.10x</strong>
+        </label>
+        <input id="speed-range" type="range" min="0.7" max="2.0" step="0.05" value="1.1" />
+      </div>
+
+      <div class="gv-setting-row gv-voice-row">
+        <label id="voice-label" for="voice-select" class="gv-label">Voz local (Piper)</label>
+        <div class="gv-voice-controls">
+          <select id="voice-select" class="gv-select"></select>
+          <button id="btn-download-voice" class="gv-btn gv-btn-secondary gv-btn-sm" hidden>
+            Descargar
+          </button>
+        </div>
+      </div>
+
+      <div class="gv-checks">
+        <label class="gv-check">
+          <input type="checkbox" id="chk-interrupt" />
+          <span>Interrumpir al escribir</span>
+        </label>
+        <label class="gv-check">
+          <input type="checkbox" id="chk-announce-code" />
+          <span>Anunciar bloques de código</span>
+        </label>
+        <label class="gv-check">
+          <input type="checkbox" id="chk-progress-updates" />
+          <span>Leer avances en curso</span>
+        </label>
+        <label class="gv-check">
+          <input type="checkbox" id="chk-floating-widget" />
+          <span>Botón flotante en pantalla</span>
+        </label>
+      </div>
+    </section>
+
+    <section class="gv-card gv-speak-card">
+      <form id="custom-speak-form" class="gv-speak-form">
+        <input
+          id="custom-speak-input"
+          type="text"
+          class="gv-input"
+          placeholder="Pega o escribe un texto para leerlo ahora..."
+          autocomplete="off"
+        />
+        <button type="submit" class="gv-btn gv-btn-secondary">Leer</button>
+      </form>
+    </section>
+
+    <section class="gv-card gv-messages-card">
+      <div class="gv-messages-header">
+        <span class="gv-section-label">Respuestas del chat</span>
+        <button id="btn-refresh" class="gv-btn gv-btn-ghost gv-btn-sm" title="Actualizar lista">
+          ↻ Actualizar
+        </button>
+      </div>
+      <div id="messages-list" class="gv-messages-list">
+        <p class="gv-muted gv-empty">Cargando respuestas recientes...</p>
+      </div>
+    </section>
+
+    <footer id="toast-bar" class="gv-toast" hidden></footer>
+  </div>
+  <script>/*__INLINE_JS__*/</script>
+</body>
+</html>

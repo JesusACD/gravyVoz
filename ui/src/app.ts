@@ -1,0 +1,493 @@
+import {
+  App,
+  applyDocumentTheme,
+  applyHostStyleVariables,
+} from "@modelcontextprotocol/ext-apps";
+
+type TtsEngine = "piper" | "edge";
+
+interface PlaybackState {
+  status: "idle" | "playing" | "paused";
+  chunk_index: number;
+  total_chunks: number;
+  current_text: string;
+  engine?: TtsEngine;
+  voice: string;
+  speed: number;
+  meta?: {
+    source?: string;
+    step_index?: number;
+    transcript_path?: string;
+  };
+  last_error?: string;
+}
+
+interface GravyConfig {
+  enabled: boolean;
+  engine: TtsEngine;
+  voice: string;
+  edge_voice: string;
+  speed: number;
+  max_chars: number;
+  interrupt_on_new_prompt: boolean;
+  announce_code_blocks: boolean;
+  read_progress_updates: boolean;
+  floating_widget: boolean;
+}
+
+interface CatalogVoice {
+  id: string;
+  label: string;
+}
+
+interface ChatMessage {
+  step_index: number;
+  created_at: string;
+  preview: string;
+  char_count: number;
+}
+
+interface Snapshot {
+  playback: PlaybackState;
+  config: GravyConfig;
+  voices: string[];
+  catalog_voices?: CatalogVoice[];
+  edge_voices?: CatalogVoice[];
+  widget_running?: boolean;
+  transcript_path?: string;
+  messages?: ChatMessage[];
+}
+
+const el = {
+  statusBadge: document.getElementById("status-badge") as HTMLSpanElement,
+  autoEnabled: document.getElementById("auto-enabled") as HTMLInputElement,
+  progressLabel: document.getElementById("progress-label") as HTMLSpanElement,
+  progressBar: document.getElementById("progress-bar") as HTMLDivElement,
+  currentSentence: document.getElementById("current-sentence") as HTMLParagraphElement,
+  btnPrev: document.getElementById("btn-prev") as HTMLButtonElement,
+  btnPlayPause: document.getElementById("btn-play-pause") as HTMLButtonElement,
+  btnNext: document.getElementById("btn-next") as HTMLButtonElement,
+  btnStop: document.getElementById("btn-stop") as HTMLButtonElement,
+  btnEnginePiper: document.getElementById("btn-engine-piper") as HTMLButtonElement,
+  btnEngineEdge: document.getElementById("btn-engine-edge") as HTMLButtonElement,
+  speedRange: document.getElementById("speed-range") as HTMLInputElement,
+  speedValue: document.getElementById("speed-value") as HTMLElement,
+  voiceLabel: document.getElementById("voice-label") as HTMLLabelElement,
+  voiceSelect: document.getElementById("voice-select") as HTMLSelectElement,
+  btnDownloadVoice: document.getElementById("btn-download-voice") as HTMLButtonElement,
+  chkInterrupt: document.getElementById("chk-interrupt") as HTMLInputElement,
+  chkAnnounceCode: document.getElementById("chk-announce-code") as HTMLInputElement,
+  chkProgressUpdates: document.getElementById("chk-progress-updates") as HTMLInputElement,
+  chkFloatingWidget: document.getElementById("chk-floating-widget") as HTMLInputElement,
+  customSpeakForm: document.getElementById("custom-speak-form") as HTMLFormElement,
+  customSpeakInput: document.getElementById("custom-speak-input") as HTMLInputElement,
+  btnRefresh: document.getElementById("btn-refresh") as HTMLButtonElement,
+  messagesList: document.getElementById("messages-list") as HTMLDivElement,
+  toastBar: document.getElementById("toast-bar") as HTMLElement,
+};
+
+let latestSnapshot: Snapshot | null = null;
+let lastTranscriptPath = "";
+let lastRenderedEngine: TtsEngine | null = null;
+let pollTimer: number | undefined;
+let pollInFlight = false;
+let toastTimer: number | undefined;
+let voiceBeingDownloaded = false;
+
+const app = new App({ name: "GravyVoz", version: "0.3.0" }, {});
+
+function showToast(msg: string, durationMs = 2800): void {
+  el.toastBar.textContent = msg;
+  el.toastBar.hidden = false;
+  if (toastTimer !== undefined) {
+    window.clearTimeout(toastTimer);
+  }
+  toastTimer = window.setTimeout(() => {
+    el.toastBar.hidden = true;
+  }, durationMs);
+}
+
+function applyThemeContext(ctx: ReturnType<App["getHostContext"]>): void {
+  if (!ctx) return;
+  if (ctx.theme) applyDocumentTheme(ctx.theme);
+  if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+}
+
+function renderVoices(snap: Snapshot): void {
+  const activeEngine: TtsEngine = snap.config.engine === "edge" ? "edge" : "piper";
+  const engineChanged = lastRenderedEngine !== activeEngine;
+  lastRenderedEngine = activeEngine;
+
+  el.btnEnginePiper.classList.toggle("is-active", activeEngine === "piper");
+  el.btnEngineEdge.classList.toggle("is-active", activeEngine === "edge");
+  el.voiceLabel.textContent =
+    activeEngine === "edge" ? "Voz neural (Edge TTS)" : "Voz local (Piper)";
+
+  if (activeEngine === "edge") {
+    const edgeVoices = snap.edge_voices || [];
+    const currentEdgeVoice = snap.config.edge_voice || "es-MX-DaliaNeural";
+    el.voiceSelect.innerHTML = "";
+    for (const item of edgeVoices) {
+      const opt = document.createElement("option");
+      opt.value = item.id;
+      opt.textContent = item.label;
+      el.voiceSelect.appendChild(opt);
+    }
+    el.voiceSelect.value = currentEdgeVoice;
+    el.btnDownloadVoice.hidden = true;
+    return;
+  }
+
+  const installed = new Set(snap.voices || []);
+  const catalog = snap.catalog_voices || [];
+  const catalogMap = new Map(catalog.map((c) => [c.id, c.label]));
+  const currentVoice = snap.config.voice;
+
+  const previousSelection = engineChanged ? currentVoice : el.voiceSelect.value || currentVoice;
+  el.voiceSelect.innerHTML = "";
+
+  const installedGroup = document.createElement("optgroup");
+  installedGroup.label = "Instaladas localmente";
+  for (const id of snap.voices || []) {
+    const opt = document.createElement("option");
+    opt.value = id;
+    opt.textContent = catalogMap.get(id) || id;
+    installedGroup.appendChild(opt);
+  }
+  el.voiceSelect.appendChild(installedGroup);
+
+  const downloadable = catalog.filter((c) => !installed.has(c.id));
+  if (downloadable.length > 0) {
+    const dlGroup = document.createElement("optgroup");
+    dlGroup.label = "Disponibles para descargar";
+    for (const item of downloadable) {
+      const opt = document.createElement("option");
+      opt.value = item.id;
+      opt.textContent = `⬇ ${item.label}`;
+      dlGroup.appendChild(opt);
+    }
+    el.voiceSelect.appendChild(dlGroup);
+  }
+
+  const target =
+    installed.has(previousSelection) || downloadable.some((d) => d.id === previousSelection)
+      ? previousSelection
+      : currentVoice;
+  if (target) {
+    el.voiceSelect.value = target;
+  }
+
+  const selected = el.voiceSelect.value;
+  const needsDownload = Boolean(selected) && !installed.has(selected);
+  el.btnDownloadVoice.hidden = !needsDownload;
+  el.btnDownloadVoice.disabled = voiceBeingDownloaded;
+  el.btnDownloadVoice.textContent = voiceBeingDownloaded ? "Descargando..." : "Descargar";
+}
+
+function renderMessages(snap: Snapshot): void {
+  if (!snap.messages) return;
+  const messages = snap.messages;
+  const activeStep = snap.playback.status !== "idle" ? snap.playback.meta?.step_index : undefined;
+
+  el.messagesList.innerHTML = "";
+  if (messages.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "gv-muted gv-empty";
+    empty.textContent = "Aún no hay respuestas de asistente registradas.";
+    el.messagesList.appendChild(empty);
+    return;
+  }
+
+  for (let i = 0; i < messages.length; i++) {
+    const msg = messages[i];
+    const row = document.createElement("div");
+    row.className = "gv-msg-item" + (activeStep === msg.step_index ? " is-active" : "");
+
+    const body = document.createElement("div");
+    body.className = "gv-msg-body";
+
+    const meta = document.createElement("div");
+    meta.className = "gv-msg-meta";
+    const stepText = msg.step_index >= 0 ? `Paso ${msg.step_index}` : `Mensaje ${i + 1}`;
+    meta.textContent = `${stepText} · ${msg.char_count} caracteres`;
+
+    const preview = document.createElement("div");
+    preview.className = "gv-msg-preview";
+    preview.textContent = msg.preview;
+
+    body.appendChild(meta);
+    body.appendChild(preview);
+
+    const btn = document.createElement("button");
+    btn.className = "gv-btn gv-btn-secondary gv-btn-sm";
+    btn.textContent = "▶ Escuchar";
+    btn.addEventListener("click", () => {
+      void callControl({
+        action: "play_message",
+        step_index: msg.step_index,
+        message_index: i,
+        transcript_path: lastTranscriptPath,
+      });
+    });
+
+    row.appendChild(body);
+    row.appendChild(btn);
+    el.messagesList.appendChild(row);
+  }
+}
+
+function renderSnapshot(snap: Snapshot): void {
+  const prevMessages = latestSnapshot?.messages;
+  if (!snap.messages && prevMessages) {
+    snap.messages = prevMessages;
+  }
+  latestSnapshot = snap;
+  if (snap.transcript_path) {
+    lastTranscriptPath = snap.transcript_path;
+  }
+
+  const pb = snap.playback;
+  const cfg = snap.config;
+
+  el.statusBadge.className = `gv-badge gv-badge-${pb.status}`;
+  if (pb.status === "playing") {
+    el.statusBadge.textContent = "Reproduciendo";
+    el.btnPlayPause.textContent = "⏸ Pausar";
+  } else if (pb.status === "paused") {
+    el.statusBadge.textContent = "Pausado";
+    el.btnPlayPause.textContent = "▶ Reanudar";
+  } else {
+    el.statusBadge.textContent = "Listo";
+    el.btnPlayPause.textContent = "▶ Leer última";
+  }
+
+  const total = pb.total_chunks || 0;
+  const current = total > 0 ? Math.min(total, pb.chunk_index + 1) : 0;
+  el.progressLabel.textContent = `${current} / ${total}`;
+  const pct = total > 0 ? Math.round((current / total) * 100) : 0;
+  el.progressBar.style.width = `${pct}%`;
+
+  el.currentSentence.textContent =
+    pb.current_text ||
+    (pb.last_error
+      ? pb.last_error
+      : "Pulsa 'Leer última' o elige cualquier respuesta del chat.");
+
+  const hasQueue = pb.status !== "idle" && total > 0;
+  el.btnPrev.disabled = !hasQueue || pb.chunk_index <= 0;
+  el.btnNext.disabled = !hasQueue || pb.chunk_index >= total - 1;
+  el.btnStop.disabled = pb.status === "idle";
+
+  el.autoEnabled.checked = Boolean(cfg.enabled);
+  el.chkInterrupt.checked = Boolean(cfg.interrupt_on_new_prompt);
+  el.chkAnnounceCode.checked = Boolean(cfg.announce_code_blocks);
+  el.chkProgressUpdates.checked = Boolean(cfg.read_progress_updates);
+  el.chkFloatingWidget.checked =
+    snap.widget_running !== undefined ? Boolean(snap.widget_running) : Boolean(cfg.floating_widget);
+
+  if (document.activeElement !== el.speedRange) {
+    el.speedRange.value = String(cfg.speed);
+  }
+  el.speedValue.textContent = `${Number(el.speedRange.value).toFixed(2)}x`;
+
+  renderVoices(snap);
+  renderMessages(snap);
+  scheduleNextPoll();
+}
+
+function scheduleNextPoll(): void {
+  if (pollTimer !== undefined) {
+    window.clearTimeout(pollTimer);
+  }
+  if (document.hidden) return;
+  const delay = latestSnapshot?.playback.status === "playing" ? 500 : 2500;
+  pollTimer = window.setTimeout(() => {
+    void refreshState(false);
+  }, delay);
+}
+
+async function callServer(name: string, args: Record<string, unknown>): Promise<Snapshot | null> {
+  const res = await app.callServerTool({ name, arguments: args });
+  const structured = res?.structuredContent as unknown as Snapshot | undefined;
+  if (res?.isError) {
+    const firstText = res.content?.find((c) => c.type === "text");
+    if (firstText && "text" in firstText && firstText.text) {
+      showToast(firstText.text, 4000);
+    }
+  }
+  if (structured && structured.playback) {
+    renderSnapshot(structured);
+    return structured;
+  }
+  return null;
+}
+
+async function refreshState(includeMessages: boolean): Promise<void> {
+  if (pollInFlight) return;
+  pollInFlight = true;
+  try {
+    await callServer("gravyvoz_get_state", {
+      include_messages: includeMessages,
+      transcript_path: lastTranscriptPath,
+    });
+  } catch {
+    // Silent on transient poll hiccups
+  } finally {
+    pollInFlight = false;
+    scheduleNextPoll();
+  }
+}
+
+async function callControl(args: Record<string, unknown>): Promise<void> {
+  try {
+    await callServer("gravyvoz_control", args);
+  } catch (err) {
+    showToast(`Error: ${String(err)}`);
+  }
+}
+
+async function updateConfig(args: Record<string, unknown>): Promise<void> {
+  try {
+    await callServer("gravyvoz_update_config", args);
+  } catch (err) {
+    showToast(`No se pudo guardar la configuración: ${String(err)}`);
+  }
+}
+
+el.autoEnabled.addEventListener("change", () => {
+  void updateConfig({ enabled: el.autoEnabled.checked });
+});
+
+el.chkInterrupt.addEventListener("change", () => {
+  void updateConfig({ interrupt_on_new_prompt: el.chkInterrupt.checked });
+});
+
+el.chkAnnounceCode.addEventListener("change", () => {
+  void updateConfig({ announce_code_blocks: el.chkAnnounceCode.checked });
+});
+
+el.chkProgressUpdates.addEventListener("change", () => {
+  void updateConfig({ read_progress_updates: el.chkProgressUpdates.checked });
+});
+
+el.chkFloatingWidget.addEventListener("change", () => {
+  void updateConfig({ floating_widget: el.chkFloatingWidget.checked });
+});
+
+el.speedRange.addEventListener("input", () => {
+  el.speedValue.textContent = `${Number(el.speedRange.value).toFixed(2)}x`;
+});
+
+el.speedRange.addEventListener("change", () => {
+  void updateConfig({ speed: Number(el.speedRange.value) });
+});
+
+el.btnEnginePiper.addEventListener("click", () => {
+  void updateConfig({ engine: "piper" });
+});
+
+el.btnEngineEdge.addEventListener("click", () => {
+  void updateConfig({ engine: "edge" });
+});
+
+el.voiceSelect.addEventListener("change", () => {
+  const selected = el.voiceSelect.value;
+  const activeEngine = latestSnapshot?.config.engine === "edge" ? "edge" : "piper";
+  if (activeEngine === "edge") {
+    void updateConfig({ edge_voice: selected });
+    return;
+  }
+
+  const installed = new Set(latestSnapshot?.voices || []);
+  if (installed.has(selected)) {
+    el.btnDownloadVoice.hidden = true;
+    void updateConfig({ voice: selected });
+  } else {
+    el.btnDownloadVoice.hidden = false;
+  }
+});
+
+el.btnDownloadVoice.addEventListener("click", async () => {
+  const target = el.voiceSelect.value;
+  if (!target || voiceBeingDownloaded) return;
+  voiceBeingDownloaded = true;
+  el.btnDownloadVoice.disabled = true;
+  el.btnDownloadVoice.textContent = "Descargando...";
+  showToast(`Descargando voz ${target}...`, 6000);
+  try {
+    await callServer("gravyvoz_download_voice", { voice_name: target });
+    showToast(`Voz ${target} instalada y activada.`);
+  } catch (err) {
+    showToast(`Error al descargar: ${String(err)}`, 4500);
+  } finally {
+    voiceBeingDownloaded = false;
+    if (latestSnapshot) {
+      renderVoices(latestSnapshot);
+    }
+  }
+});
+
+el.btnPlayPause.addEventListener("click", () => {
+  const status = latestSnapshot?.playback.status ?? "idle";
+  if (status === "idle") {
+    void callControl({ action: "play_latest", transcript_path: lastTranscriptPath });
+  } else {
+    void callControl({ action: "toggle_pause" });
+  }
+});
+
+el.btnStop.addEventListener("click", () => {
+  void callControl({ action: "stop" });
+});
+
+el.btnPrev.addEventListener("click", () => {
+  void callControl({ action: "prev" });
+});
+
+el.btnNext.addEventListener("click", () => {
+  void callControl({ action: "next" });
+});
+
+el.btnRefresh.addEventListener("click", () => {
+  void refreshState(true);
+});
+
+el.customSpeakForm.addEventListener("submit", (event) => {
+  event.preventDefault();
+  const text = el.customSpeakInput.value.trim();
+  if (!text) return;
+  el.customSpeakInput.value = "";
+  void callControl({ action: "play_text", text });
+});
+
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) {
+    void refreshState(true);
+  } else if (pollTimer !== undefined) {
+    window.clearTimeout(pollTimer);
+  }
+});
+
+// Register handlers BEFORE connecting.
+app.ontoolinput = () => {
+  el.currentSentence.textContent = "Conectando con GravyVoz...";
+};
+
+app.ontoolresult = (result) => {
+  const structured = result?.structuredContent as unknown as Snapshot | undefined;
+  if (structured && structured.playback) {
+    renderSnapshot(structured);
+  }
+};
+
+app.onhostcontextchanged = (ctx) => {
+  applyThemeContext(ctx);
+};
+
+async function init(): Promise<void> {
+  await app.connect();
+  applyThemeContext(app.getHostContext());
+  await refreshState(true);
+}
+
+void init();

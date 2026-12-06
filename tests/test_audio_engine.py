@@ -1,0 +1,360 @@
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import numpy as np
+
+SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from audio_engine import AudioEngine
+from edge_tts_synth import speed_to_edge_rate
+from transcript import find_latest_transcript_path, list_assistant_messages
+
+
+class _FakeStream:
+    def __init__(self, *args, **kwargs) -> None:
+        self.writes: list[np.ndarray] = []
+
+    def start(self) -> None:
+        pass
+
+    def write(self, data: np.ndarray) -> None:
+        self.writes.append(data)
+        time.sleep(0.015)
+
+    def stop(self) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
+
+
+class TestAudioEngineAndTranscript(unittest.TestCase):
+    def test_pause_resume_skip_and_stop_transitions(self) -> None:
+        engine = AudioEngine()
+
+        def fake_load_voice(voice_name: str):
+            return voice_name or "fake-voice", object()
+
+        def fake_synth(voice, text: str, speed: float):
+            # 0.25s of silence at 22050 Hz -> multiple 40ms slices
+            return 22050, np.zeros(int(22050 * 0.25), dtype=np.float32)
+
+        with (
+            mock.patch.object(engine, "_load_voice", side_effect=fake_load_voice),
+            mock.patch.object(engine, "_synthesize_piper_chunk", side_effect=fake_synth),
+            mock.patch("audio_engine.sd.OutputStream", side_effect=_FakeStream),
+        ):
+            st = engine.play_text(
+                "Primera oración de prueba. Segunda oración de prueba. Tercera oración de prueba.",
+                engine="piper",
+                voice="es_MX-claude-high",
+                speed=1.1,
+            )
+            self.assertEqual(st["status"], "playing")
+            self.assertEqual(st["total_chunks"], 1)
+
+            # Force multiple chunks by using longer text
+            st = engine.play_text(
+                ("Oración larga número uno para probar pausa y salto. " * 8).strip(),
+                engine="piper",
+                voice="es_MX-claude-high",
+                speed=1.1,
+            )
+            self.assertGreaterEqual(st["total_chunks"], 2)
+
+            time.sleep(0.03)
+            paused = engine.pause()
+            self.assertEqual(paused["status"], "paused")
+
+            skipped = engine.skip(1)
+            self.assertEqual(skipped["chunk_index"], 1)
+            self.assertEqual(skipped["status"], "paused")
+
+            resumed = engine.resume()
+            self.assertEqual(resumed["status"], "playing")
+
+            stopped = engine.stop()
+            self.assertEqual(stopped["status"], "idle")
+            self.assertEqual(stopped["total_chunks"], 0)
+
+    def test_list_assistant_messages_and_latest_transcript(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            brain = Path(tmp)
+            logs_old = brain / "conv-old" / ".system_generated" / "logs"
+            logs_new = brain / "conv-new" / ".system_generated" / "logs"
+            logs_old.mkdir(parents=True)
+            logs_new.mkdir(parents=True)
+
+            old_file = logs_old / "transcript_full.jsonl"
+            old_file.write_text(
+                json.dumps(
+                    {
+                        "step_index": 1,
+                        "source": "MODEL",
+                        "type": "PLANNER_RESPONSE",
+                        "content": "Vieja conversación",
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            time.sleep(0.02)
+
+            new_file = logs_new / "transcript_full.jsonl"
+            records = [
+                {"step_index": 0, "type": "USER_INPUT", "content": "Hola"},
+                {
+                    "step_index": 1,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-12-06T12:00:00Z",
+                    "content": "Primera respuesta.",
+                },
+                {
+                    "step_index": 3,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-12-06T12:01:00Z",
+                    "content": "Segunda respuesta más reciente.",
+                },
+            ]
+            new_file.write_text(
+                "\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8"
+            )
+
+            latest = find_latest_transcript_path(brain_dir=brain)
+            self.assertEqual(latest, new_file)
+
+            resolved, msgs = list_assistant_messages(brain_dir=brain, limit=10)
+            self.assertEqual(Path(resolved), new_file)
+            self.assertEqual(len(msgs), 2)
+            self.assertEqual(msgs[0]["step_index"], 3)
+            self.assertEqual(msgs[0]["content"], "Segunda respuesta más reciente.")
+            self.assertEqual(msgs[1]["step_index"], 1)
+
+    def test_handle_ipc_command_routes_speak_pause_stop(self) -> None:
+        engine = AudioEngine()
+        with mock.patch.object(engine, "play_text") as play_mock:
+            engine.handle_ipc_command({"action": "speak", "text": "Hola", "speed": 1.2})
+            play_mock.assert_called_once()
+        with mock.patch.object(engine, "pause") as pause_mock:
+            engine.handle_ipc_command({"action": "pause"})
+            pause_mock.assert_called_once()
+        with mock.patch.object(engine, "stop") as stop_mock:
+            engine.handle_ipc_command({"action": "stop"})
+            stop_mock.assert_called_once()
+
+    def test_speed_to_edge_rate_conversions_and_clamping(self) -> None:
+        self.assertEqual(speed_to_edge_rate(0.7), "-30%")
+        self.assertEqual(speed_to_edge_rate(1.0), "+0%")
+        self.assertEqual(speed_to_edge_rate(1.1), "+10%")
+        self.assertEqual(speed_to_edge_rate(1.5), "+50%")
+        self.assertEqual(speed_to_edge_rate(0.2), "-50%")
+        self.assertEqual(speed_to_edge_rate(3.0), "+100%")
+
+    def test_edge_engine_pause_resume_stop_and_piper_fallback(self) -> None:
+        engine = AudioEngine()
+
+        def fake_edge_pcm(text: str, voice: str = "es-MX-DaliaNeural", speed: float = 1.0):
+            return 24000, np.zeros(int(24000 * 0.25), dtype=np.float32)
+
+        with (
+            mock.patch("audio_engine.synthesize_edge_pcm", side_effect=fake_edge_pcm),
+            mock.patch("audio_engine.sd.OutputStream", side_effect=_FakeStream),
+        ):
+            st = engine.play_text(
+                "Oración uno con Edge TTS.",
+                engine="edge",
+                voice="es-MX-DaliaNeural",
+                speed=1.1,
+            )
+            self.assertEqual(st["status"], "playing")
+            self.assertEqual(st["engine"], "edge")
+            self.assertEqual(st["voice"], "es-MX-DaliaNeural")
+
+            time.sleep(0.03)
+            self.assertEqual(engine.pause()["status"], "paused")
+            self.assertEqual(engine.resume()["status"], "playing")
+            self.assertEqual(engine.stop()["status"], "idle")
+
+        # Test automatic fallback to Piper when Edge fails
+        fallback_called = threading.Event()
+
+        def fake_load_voice(voice_name: str):
+            return voice_name or "es_MX-claude-high", object()
+
+        def fake_piper_chunk(voice, text: str, speed: float):
+            fallback_called.set()
+            return 22050, np.zeros(int(22050 * 0.08), dtype=np.float32)
+
+        with (
+            mock.patch("audio_engine.synthesize_edge_pcm", side_effect=RuntimeError("offline")),
+            mock.patch.object(engine, "_load_voice", side_effect=fake_load_voice),
+            mock.patch.object(engine, "_synthesize_piper_chunk", side_effect=fake_piper_chunk),
+            mock.patch("audio_engine.sd.OutputStream", side_effect=_FakeStream),
+        ):
+            engine.play_text(
+                "Respaldo automático a Piper.",
+                engine="edge",
+                voice="es-MX-DaliaNeural",
+                speed=1.0,
+            )
+            self.assertTrue(fallback_called.wait(timeout=1.5))
+            time.sleep(0.05)
+            st = engine.get_state()
+            self.assertIn("Piper", st["last_error"])
+            engine.stop()
+
+    def test_enqueue_or_play_appends_chunks_and_persists_live_state(self) -> None:
+        engine = AudioEngine()
+        with tempfile.TemporaryDirectory() as tmp:
+            live_file = Path(tmp) / "live_state.json"
+
+            def fake_load_voice(voice_name: str):
+                return voice_name or "es_MX-claude-high", object()
+
+            def fake_synth(voice, text: str, speed: float):
+                return 22050, np.zeros(int(22050 * 0.25), dtype=np.float32)
+
+            with (
+                mock.patch("audio_engine.LIVE_STATE_FILE", live_file),
+                mock.patch.object(engine, "_load_voice", side_effect=fake_load_voice),
+                mock.patch.object(engine, "_synthesize_piper_chunk", side_effect=fake_synth),
+                mock.patch("audio_engine.sd.OutputStream", side_effect=_FakeStream),
+            ):
+                st1 = engine.enqueue_or_play(
+                    "Primer avance de progreso.",
+                    engine="piper",
+                    voice="es_MX-claude-high",
+                    meta={"conversation_id": "conv-1", "step_index": 5},
+                )
+                self.assertEqual(st1["status"], "playing")
+                self.assertEqual(st1["total_chunks"], 1)
+
+                st2 = engine.enqueue_or_play(
+                    "Segundo avance en el mismo turno.",
+                    engine="piper",
+                    voice="es_MX-claude-high",
+                    meta={"conversation_id": "conv-1", "step_index": 7},
+                )
+                self.assertEqual(st2["total_chunks"], 2)
+                self.assertTrue(live_file.is_file())
+                persisted = json.loads(live_file.read_text(encoding="utf-8"))
+                self.assertIn(persisted["status"], ("playing", "idle"))
+                engine.stop()
+
+    def test_hook_post_invocation_dedup_and_pre_invocation_isolation(self) -> None:
+        import hook
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            transcript_path = tmp_dir / "transcript_full.jsonl"
+            transcript_path.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "Haz algo"}),
+                        json.dumps(
+                            {
+                                "step_index": 2,
+                                "source": "MODEL",
+                                "type": "PLANNER_RESPONSE",
+                                "content": "Avanzando con las pruebas.",
+                                "tool_calls": [{"name": "run_command"}],
+                            }
+                        ),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            saved_state: dict = {}
+
+            def fake_load_state():
+                return dict(saved_state)
+
+            def fake_save_state(st: dict):
+                saved_state.clear()
+                saved_state.update(st)
+
+            cfg = {
+                "enabled": True,
+                "engine": "piper",
+                "voice": "es_MX-claude-high",
+                "edge_voice": "es-MX-DaliaNeural",
+                "speed": 1.1,
+                "max_chars": 3500,
+                "interrupt_on_new_prompt": True,
+                "announce_code_blocks": True,
+                "read_progress_updates": True,
+            }
+
+            with (
+                mock.patch.object(hook, "load_config", return_value=cfg),
+                mock.patch.object(hook, "load_state", side_effect=fake_load_state),
+                mock.patch.object(hook, "save_state", side_effect=fake_save_state),
+                mock.patch.object(hook, "send_mcp_command", return_value=True) as send_mock,
+                mock.patch.object(hook, "stop_playback") as stop_mock,
+                mock.patch.object(hook, "PID_FILE", tmp_dir / "missing.pid"),
+                mock.patch.object(hook, "MCP_PID_FILE", transcript_path),
+            ):
+                # 1. PostInvocation speaks intermediate step 2 via enqueue
+                hook._handle_post_invocation(
+                    {
+                        "hookEventName": "PostInvocation",
+                        "conversationId": "conv-A",
+                        "lastUserInput": "Haz algo",
+                        "transcriptPath": str(transcript_path),
+                    }
+                )
+                self.assertEqual(send_mock.call_count, 1)
+                self.assertEqual(send_mock.call_args[0][0]["action"], "enqueue")
+                self.assertEqual(saved_state["last_spoken_step"], 2)
+
+                # 2. Stop with same step 2 is deduplicated (not spoken again)
+                hook._handle_stop(
+                    {
+                        "hookEventName": "Stop",
+                        "terminationReason": "NO_TOOL_CALL",
+                        "conversationId": "conv-A",
+                        "lastUserInput": "Haz algo",
+                        "transcriptPath": str(transcript_path),
+                    }
+                )
+                self.assertEqual(send_mock.call_count, 1)
+
+                # 3. PreInvocation from a DIFFERENT conversation does NOT interrupt conv-A
+                hook._handle_pre_invocation(
+                    {
+                        "hookEventName": "PreInvocation",
+                        "conversationId": "conv-B",
+                        "lastUserInput": "Otro chat",
+                        "initialNumSteps": 10,
+                    }
+                )
+                stop_mock.assert_not_called()
+
+                # 4. PreInvocation from the SAME conversation with new prompt DOES interrupt
+                hook._handle_pre_invocation(
+                    {
+                        "hookEventName": "PreInvocation",
+                        "conversationId": "conv-A",
+                        "lastUserInput": "Nuevo prompt",
+                        "initialNumSteps": 5,
+                    }
+                )
+                stop_mock.assert_called_once()
+
+
+if __name__ == "__main__":
+    unittest.main()

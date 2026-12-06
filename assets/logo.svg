@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" fill="none">
+  <defs>
+    <linearGradient id="gv-bg" x1="26" y1="26" x2="230" y2="230" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4F46E5"/>
+      <stop offset="55%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#06B6D4"/>
+    </linearGradient>
+    <linearGradient id="gv-glow" x1="56" y1="56" x2="200" y2="200" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.0"/>
+    </linearGradient>
+  </defs>
+  <!-- 10% outer margin: 26px padding on 256x256 -->
+  <rect x="26" y="26" width="204" height="204" rx="46" fill="url(#gv-bg)"/>
+  <rect x="27.5" y="27.5" width="201" height="201" rx="44.5" stroke="#FFFFFF" stroke-opacity="0.24" stroke-width="3"/>
+  <rect x="26" y="26" width="204" height="204" rx="46" fill="url(#gv-glow)"/>
+  <!-- Soundwave bars -->
+  <rect x="64" y="108" width="16" height="40" rx="8" fill="#FFFFFF" fill-opacity="0.9"/>
+  <rect x="92" y="82" width="16" height="92" rx="8" fill="#FFFFFF"/>
+  <rect x="120" y="62" width="16" height="132" rx="8" fill="#FFFFFF"/>
+  <rect x="148" y="86" width="16" height="84" rx="8" fill="#FFFFFF"/>
+  <rect x="176" y="106" width="16" height="44" rx="8" fill="#A5F3FC"/>
+</svg>

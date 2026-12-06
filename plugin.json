@@ -1,0 +1,18 @@
+{
+  "name": "gravy-voz",
+  "displayName": "GravyVoz",
+  "version": "0.4.0",
+  "description": "Lee en voz alta respuestas y avances del chat de Antigravity con botón flotante siempre visible, panel integrado, Piper TTS local y Edge TTS.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "JesusACD",
+    "url": "https://github.com/JesusACD"
+  },
+  "homepage": "https://github.com/JesusACD/gravyVoz",
+  "repository": "https://github.com/JesusACD/gravyVoz",
+  "suggestedPrompts": [
+    "Abre el panel de control de GravyVoz",
+    "Muestra u oculta el botón flotante de GravyVoz",
+    "Pausa, reanuda o detén la voz de GravyVoz"
+  ]
+}

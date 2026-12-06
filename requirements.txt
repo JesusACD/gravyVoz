@@ -1,0 +1,5 @@
+piper-tts>=1.9.0
+mcp>=2.0.0
+sounddevice>=0.5.0
+edge-tts>=7.0.0
+miniaudio>=1.70

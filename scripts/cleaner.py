@@ -1,0 +1,256 @@
+from __future__ import annotations
+
+import re
+from pathlib import PurePosixPath, PureWindowsPath
+
+_LANG_SPOKEN_NAMES = {
+    "py": "Python",
+    "python": "Python",
+    "js": "JavaScript",
+    "javascript": "JavaScript",
+    "ts": "TypeScript",
+    "typescript": "TypeScript",
+    "tsx": "TypeScript",
+    "jsx": "JavaScript",
+    "sh": "consola",
+    "bash": "consola",
+    "zsh": "consola",
+    "powershell": "PowerShell",
+    "ps1": "PowerShell",
+    "pwsh": "PowerShell",
+    "cmd": "consola",
+    "bat": "consola",
+    "json": "JSON",
+    "jsonc": "JSON",
+    "yaml": "YAML",
+    "yml": "YAML",
+    "html": "HTML",
+    "css": "CSS",
+    "sql": "SQL",
+    "md": "Markdown",
+    "markdown": "Markdown",
+    "text": "texto",
+    "txt": "texto",
+}
+
+_FENCED_CODE_RE = re.compile(r"```([^\r\n`]*)\r?\n[\s\S]*?```", re.MULTILINE)
+_UNCLOSED_FENCE_RE = re.compile(r"```([^\r\n`]*)\r?\n[\s\S]*$", re.MULTILINE)
+_TABLE_SEP_RE = re.compile(r"^\s*\|?(?:\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?\s*$")
+_PLUGIN_CARD_RE = re.compile(r"<plugin-card\b[^>]*>[\s\S]*?</plugin-card>", re.IGNORECASE)
+_HTML_TAG_RE = re.compile(r"</?([a-zA-Z][a-zA-Z0-9:-]*)\b[^>]*>")
+_IMAGE_RE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
+_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
+_URL_RE = re.compile(r"(?:https?|file)://[^\s<>)\"']+")
+_WIN_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])([A-Za-z]:(?:\\|/)[^\s`\"'<>|*?()\[\]{},;]+)")
+_UNIX_PATH_RE = re.compile(r"(?<![A-Za-z0-9_:])(/(?:[A-Za-z0-9._-]+/)+[A-Za-z0-9._-]+)")
+_INLINE_CODE_RE = re.compile(r"`([^`\r\n]+)`")
+_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$")
+_BLOCKQUOTE_RE = re.compile(r"^\s{0,3}>\s?")
+_HR_RE = re.compile(r"^\s*(?:[-*_]\s*){3,}$")
+_BULLET_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+(.+)$")
+_EMOJI_RE = re.compile(
+    "["
+    "\U0001F300-\U0001F9FF"
+    "\U0001FA00-\U0001FAFF"
+    "\U00002600-\U000027BF"
+    "\U0000FE00-\U0000FE0F"
+    "\u200d"
+    "]+",
+    flags=re.UNICODE,
+)
+
+
+def _format_code_announcement(lang: str, announce: bool) -> str:
+    if not announce:
+        return " "
+    cleaned = lang.strip().lower()
+    if not cleaned:
+        return " Hay un bloque de código. "
+    spoken = _LANG_SPOKEN_NAMES.get(cleaned, cleaned if len(cleaned) <= 18 else "")
+    if spoken:
+        return f" Hay un bloque de código en {spoken}. "
+    return " Hay un bloque de código. "
+
+
+def _split_table_cells(line: str) -> list[str]:
+    stripped = line.strip()
+    if stripped.startswith("|"):
+        stripped = stripped[1:]
+    if stripped.endswith("|"):
+        stripped = stripped[:-1]
+    return [cell.strip() for cell in stripped.split("|")]
+
+
+def _convert_tables(text: str) -> str:
+    lines = text.splitlines()
+    out: list[str] = []
+    i = 0
+    n = len(lines)
+
+    while i < n:
+        if (
+            i + 1 < n
+            and "|" in lines[i]
+            and _TABLE_SEP_RE.match(lines[i + 1])
+        ):
+            header = _split_table_cells(lines[i])
+            i += 2
+            rows: list[list[str]] = []
+            while i < n and "|" in lines[i] and lines[i].strip():
+                if not _TABLE_SEP_RE.match(lines[i]):
+                    rows.append(_split_table_cells(lines[i]))
+                i += 1
+
+            if not rows:
+                continue
+            if len(rows) > 6:
+                out.append("Hay una tabla con datos en el chat.")
+                continue
+
+            spoken_rows: list[str] = []
+            for row in rows:
+                parts: list[str] = []
+                for idx, val in enumerate(row):
+                    val_clean = val.strip()
+                    if not val_clean:
+                        continue
+                    if idx < len(header) and header[idx].strip():
+                        parts.append(f"{header[idx].strip()}: {val_clean}")
+                    else:
+                        parts.append(val_clean)
+                if parts:
+                    spoken_rows.append(", ".join(parts) + ".")
+            if spoken_rows:
+                out.append(" ".join(spoken_rows))
+            continue
+
+        out.append(lines[i])
+        i += 1
+
+    return "\n".join(out)
+
+
+def _basename_win(match: re.Match[str]) -> str:
+    raw = match.group(1)
+    trimmed = raw.rstrip(".,:;!?")
+    suffix = raw[len(trimmed):]
+    name = PureWindowsPath(trimmed).name or trimmed
+    return name + suffix
+
+
+def _basename_unix(match: re.Match[str]) -> str:
+    raw = match.group(1)
+    trimmed = raw.rstrip(".,:;!?")
+    suffix = raw[len(trimmed):]
+    name = PurePosixPath(trimmed).name or trimmed
+    return name + suffix
+
+
+def _replace_inline_code(match: re.Match[str]) -> str:
+    inner = match.group(1).strip()
+    if len(inner) > 80:
+        return "un comando"
+    return inner
+
+
+def _ensure_terminal_punct(line: str) -> str:
+    s = line.strip()
+    if not s:
+        return ""
+    if s[-1] in ".!?:;…":
+        return s
+    return s + "."
+
+
+def _truncate_at_sentence(text: str, max_chars: int) -> str:
+    if len(text) <= max_chars:
+        return text
+    suffix = " El resto continúa en el chat."
+    budget = max(80, max_chars - len(suffix))
+    snippet = text[:budget]
+    last_end = max(snippet.rfind(". "), snippet.rfind("! "), snippet.rfind("? "))
+    if last_end >= budget // 2:
+        snippet = snippet[: last_end + 1]
+    else:
+        last_space = snippet.rfind(" ")
+        if last_space > 0:
+            snippet = snippet[:last_space]
+        snippet = snippet.rstrip(" ,;:-") + "."
+    return snippet.strip() + suffix
+
+
+def clean_for_speech(
+    text: str,
+    *,
+    max_chars: int = 3500,
+    announce_code_blocks: bool = True,
+) -> str:
+    if not text or not text.strip():
+        return ""
+
+    # 1. Replace fenced code blocks before table/line processing
+    cleaned = _FENCED_CODE_RE.sub(
+        lambda m: _format_code_announcement(m.group(1), announce_code_blocks),
+        text,
+    )
+    cleaned = _UNCLOSED_FENCE_RE.sub(
+        lambda m: _format_code_announcement(m.group(1), announce_code_blocks),
+        cleaned,
+    )
+
+    # 2. Convert or summarize Markdown tables
+    cleaned = _convert_tables(cleaned)
+
+    # 3. Remove plugin cards & HTML tags (keeping inner text of normal tags)
+    cleaned = _PLUGIN_CARD_RE.sub(" ", cleaned)
+    cleaned = _HTML_TAG_RE.sub(" ", cleaned)
+
+    # 4. Images, links, and bare URLs
+    cleaned = _IMAGE_RE.sub(" ", cleaned)
+    cleaned = _LINK_RE.sub(r"\1", cleaned)
+    cleaned = _URL_RE.sub(" ", cleaned)
+
+    # 5. Simplify absolute file paths to basename
+    cleaned = _WIN_PATH_RE.sub(_basename_win, cleaned)
+    cleaned = _UNIX_PATH_RE.sub(_basename_unix, cleaned)
+
+    # 6. Inline code backticks
+    cleaned = _INLINE_CODE_RE.sub(_replace_inline_code, cleaned)
+
+    # 7. Strip Markdown emphasis / strikethrough markers
+    cleaned = cleaned.replace("**", "").replace("__", "").replace("~~", "")
+    cleaned = re.sub(r"(?<!\w)[*_]([^*_]+)[*_](?!\w)", r"\1", cleaned)
+
+    # 8. Process line-by-line for headings, blockquotes, rules, and bullets
+    processed_lines: list[str] = []
+    for raw_line in cleaned.splitlines():
+        line = _BLOCKQUOTE_RE.sub("", raw_line).strip()
+        if not line:
+            continue
+        if _HR_RE.match(line):
+            continue
+
+        heading_match = _HEADING_RE.match(line)
+        if heading_match:
+            processed_lines.append(_ensure_terminal_punct(heading_match.group(1)))
+            continue
+
+        bullet_match = _BULLET_RE.match(line)
+        if bullet_match:
+            processed_lines.append(_ensure_terminal_punct(bullet_match.group(1)))
+            continue
+
+        processed_lines.append(line)
+
+    cleaned = " ".join(processed_lines)
+
+    # 9. Strip emojis and normalize whitespace / punctuation
+    cleaned = _EMOJI_RE.sub(" ", cleaned)
+    cleaned = re.sub(r"\s+([.,!?;:])", r"\1", cleaned)
+    cleaned = re.sub(r"\.{2,}", ".", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+
+    if not cleaned:
+        return ""
+
+    return _truncate_at_sentence(cleaned, max_chars)
