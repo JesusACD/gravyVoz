@@ -20,6 +20,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "read_progress_updates": True,
     "floating_widget": True,
     "widget_only_in_antigravity": True,
+    "widget_offset_right": 24,
+    "widget_offset_bottom": 76,
     "widget_x": None,
     "widget_y": None,
 }
@@ -74,6 +76,11 @@ def load_config() -> dict[str, Any]:
     cfg["read_progress_updates"] = bool(cfg.get("read_progress_updates", True))
     cfg["floating_widget"] = bool(cfg.get("floating_widget", True))
     cfg["widget_only_in_antigravity"] = bool(cfg.get("widget_only_in_antigravity", True))
+    for off_key, default_off in (("widget_offset_right", 24), ("widget_offset_bottom", 76)):
+        try:
+            cfg[off_key] = max(0, int(cfg.get(off_key, default_off)))
+        except (TypeError, ValueError):
+            cfg[off_key] = default_off
     for coord_key in ("widget_x", "widget_y"):
         raw_val = cfg.get(coord_key)
         if raw_val is None:

@@ -424,6 +424,30 @@ class TestAudioEngineAndTranscript(unittest.TestCase):
             )
         )
 
+    def test_floating_widget_clamps_and_docks_strictly_inside_antigravity_on_any_monitor(self) -> None:
+        from floating_widget import clamp_inside_rect, compute_docked_position
+
+        w, h = 280, 44
+        # Antigravity on Monitor 2 (right side)
+        mon2_rect = (1920, 0, 3840, 1080)
+        x, y = compute_docked_position(mon2_rect, w, h, offset_right=24, offset_bottom=76)
+        self.assertEqual((x, y), (3840 - w - 24, 1080 - h - 76))
+        self.assertGreaterEqual(x, 1930)
+        self.assertLessEqual(x + w, 3830)
+
+        # Antigravity on left secondary monitor (negative coordinates)
+        neg_rect = (-1920, 0, 0, 1080)
+        nx, ny = compute_docked_position(neg_rect, w, h, offset_right=24, offset_bottom=76)
+        self.assertEqual((nx, ny), (0 - w - 24, 1080 - h - 76))
+        self.assertGreaterEqual(nx, -1910)
+        self.assertLessEqual(nx + w, -10)
+
+        # Dragging outside Antigravity's borders clamps strictly back inside
+        cx, cy = clamp_inside_rect(100, -50, w, h, mon2_rect)
+        self.assertEqual((cx, cy), (1930, 36))
+        cx2, cy2 = clamp_inside_rect(5000, 2000, w, h, mon2_rect)
+        self.assertEqual((cx2, cy2), (3840 - w - 10, 1080 - h - 10))
+
 
 if __name__ == "__main__":
     unittest.main()

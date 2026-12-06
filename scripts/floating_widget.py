@@ -28,6 +28,10 @@ from process_ctl import (
 from transcript import extract_last_assistant_reply, list_assistant_messages
 
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_DWMWA_EXTENDED_FRAME_BOUNDS = 9
+_SWP_NOSIZE = 0x0001
+_SWP_NOZORDER = 0x0004
+_SWP_NOACTIVATE = 0x0010
 
 
 def is_antigravity_window(exe_name: str, title: str) -> bool:
@@ -57,11 +61,71 @@ def should_show_widget(
     return False
 
 
+def clamp_inside_rect(
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+    rect: tuple[int, int, int, int],
+    *,
+    pad_x: int = 10,
+    pad_top: int = 36,
+    pad_bottom: int = 10,
+) -> tuple[int, int]:
+    left, top, right, bottom = rect
+    min_x = left + pad_x
+    max_x = max(min_x, right - w - pad_x)
+    min_y = top + pad_top
+    max_y = max(min_y, bottom - h - pad_bottom)
+    clamped_x = max(min_x, min(max_x, int(x)))
+    clamped_y = max(min_y, min(max_y, int(y)))
+    return clamped_x, clamped_y
+
+
+def compute_docked_position(
+    rect: tuple[int, int, int, int],
+    w: int,
+    h: int,
+    offset_right: int,
+    offset_bottom: int,
+) -> tuple[int, int]:
+    _, _, right, bottom = rect
+    raw_x = right - w - max(0, int(offset_right))
+    raw_y = bottom - h - max(0, int(offset_bottom))
+    return clamp_inside_rect(raw_x, raw_y, w, h, rect)
+
+
 def _enable_dpi_awareness() -> None:
+    try:
+        u32 = ctypes.windll.user32
+        if hasattr(u32, "SetProcessDpiAwarenessContext"):
+            if u32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):
+                return
+    except Exception:
+        pass
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        return
+    except Exception:
+        pass
     try:
         ctypes.windll.shcore.SetProcessDpiAwareness(1)
     except Exception:
         pass
+
+
+def get_virtual_screen_rect() -> tuple[int, int, int, int]:
+    try:
+        u32 = ctypes.windll.user32
+        vx = int(u32.GetSystemMetrics(76))
+        vy = int(u32.GetSystemMetrics(77))
+        vw = int(u32.GetSystemMetrics(78))
+        vh = int(u32.GetSystemMetrics(79))
+        if vw > 0 and vh > 0:
+            return (vx, vy, vx + vw, vy + vh)
+    except Exception:
+        pass
+    return (0, 0, 1920, 1080)
 
 
 def get_foreground_window_info() -> tuple[int, int, str, str]:
@@ -117,8 +181,22 @@ def get_window_rect(hwnd: int) -> tuple[int, int, int, int] | None:
         return None
     try:
         rect = wintypes.RECT()
-        if ctypes.windll.user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+        dwm = ctypes.windll.dwmapi
+        hr = dwm.DwmGetWindowAttribute(
+            wintypes.HWND(hwnd),
+            wintypes.DWORD(_DWMWA_EXTENDED_FRAME_BOUNDS),
+            ctypes.byref(rect),
+            ctypes.sizeof(rect),
+        )
+        if hr == 0 and rect.right > rect.left and rect.bottom > rect.top:
             return (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))
+    except Exception:
+        pass
+    try:
+        rect = wintypes.RECT()
+        if ctypes.windll.user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            if rect.right > rect.left and rect.bottom > rect.top:
+                return (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))
     except Exception:
         pass
     return None
@@ -172,7 +250,7 @@ class GravyVozFloatingWidget:
         self._dragging = False
         self._visible = False
         self._last_ag_hwnd = 0
-        self._last_dock_rect: tuple[int, int, int, int] | None = None
+        self._last_dock_state: tuple[Any, ...] | None = None
         self._pulse_phase = False
         self._caption_visible = False
         self._last_render_key: tuple[Any, ...] | None = None
@@ -310,40 +388,56 @@ class GravyVozFloatingWidget:
         self.root.withdraw()
         self._poll()
 
-    def _apply_initial_position(self) -> None:
+    def _widget_size(self) -> tuple[int, int]:
         self.root.update_idletasks()
-        w = self.root.winfo_reqwidth()
-        h = self.root.winfo_reqheight()
-        screen_w = self.root.winfo_screenwidth()
-        screen_h = self.root.winfo_screenheight()
+        w = max(self.root.winfo_reqwidth(), self.root.winfo_width())
+        h = max(self.root.winfo_reqheight(), self.root.winfo_height())
+        return w, h
 
+    def _move_window(self, x: int, y: int) -> None:
+        self.root.geometry(f"+{int(x)}+{int(y)}")
+        try:
+            u32 = ctypes.windll.user32
+            hwnd = self.root.winfo_id()
+            top_hwnd = u32.GetParent(hwnd) or hwnd
+            u32.SetWindowPos(
+                top_hwnd,
+                0,
+                int(x),
+                int(y),
+                0,
+                0,
+                _SWP_NOSIZE | _SWP_NOZORDER | _SWP_NOACTIVATE,
+            )
+        except Exception:
+            pass
+
+    def _apply_initial_position(self) -> None:
+        w, h = self._widget_size()
+        vrect = get_virtual_screen_rect()
         cfg = load_config()
         x = cfg.get("widget_x")
         y = cfg.get("widget_y")
         if isinstance(x, int) and isinstance(y, int):
-            x = max(0, min(screen_w - w, x))
-            y = max(0, min(screen_h - h - 40, y))
+            cx, cy = clamp_inside_rect(x, y, w, h, vrect, pad_x=8, pad_top=8, pad_bottom=40)
         else:
-            x = max(0, screen_w - w - 24)
-            y = max(0, screen_h - h - 78)
+            cx, cy = compute_docked_position(
+                vrect, w, h, int(cfg.get("widget_offset_right", 24)), int(cfg.get("widget_offset_bottom", 76))
+            )
+        self._move_window(cx, cy)
 
-        self.root.geometry(f"+{x}+{y}")
-
-    def _dock_to_antigravity_rect(self, ag_hwnd: int) -> None:
-        rect = get_window_rect(ag_hwnd)
-        if rect is None or rect == self._last_dock_rect:
+    def _dock_inside_antigravity(self, ag_hwnd: int, cfg: dict[str, Any]) -> None:
+        ag_rect = get_window_rect(ag_hwnd)
+        if ag_rect is None:
             return
-        self._last_dock_rect = rect
-        left, top, right, bottom = rect
-        self.root.update_idletasks()
-        w = max(self.root.winfo_reqwidth(), self.root.winfo_width())
-        h = max(self.root.winfo_reqheight(), self.root.winfo_height())
-        screen_w = self.root.winfo_screenwidth()
-        screen_h = self.root.winfo_screenheight()
-
-        x = max(left + 8, min(screen_w - w - 8, right - w - 22))
-        y = max(top + 8, min(screen_h - h - 40, bottom - h - 76))
-        self.root.geometry(f"+{x}+{y}")
+        w, h = self._widget_size()
+        off_r = int(cfg.get("widget_offset_right", 24))
+        off_b = int(cfg.get("widget_offset_bottom", 76))
+        x, y = compute_docked_position(ag_rect, w, h, off_r, off_b)
+        state_key = (ag_rect, w, h, x, y)
+        if state_key != self._last_dock_state:
+            self._last_dock_state = state_key
+            self._move_window(x, y)
 
     def _start_drag(self, event: tk.Event[Any]) -> None:
         self._dragging = True
@@ -351,22 +445,41 @@ class GravyVozFloatingWidget:
         self._drag_origin_y = event.y_root - self.root.winfo_y()
 
     def _do_drag(self, event: tk.Event[Any]) -> None:
-        x = event.x_root - self._drag_origin_x
-        y = event.y_root - self._drag_origin_y
-        self.root.geometry(f"+{x}+{y}")
+        raw_x = event.x_root - self._drag_origin_x
+        raw_y = event.y_root - self._drag_origin_y
+        w, h = self._widget_size()
+        cfg = load_config()
+        if bool(cfg.get("widget_only_in_antigravity", True)) and self._last_ag_hwnd:
+            ag_rect = get_window_rect(self._last_ag_hwnd)
+            if ag_rect is not None:
+                raw_x, raw_y = clamp_inside_rect(raw_x, raw_y, w, h, ag_rect)
+        else:
+            vrect = get_virtual_screen_rect()
+            raw_x, raw_y = clamp_inside_rect(raw_x, raw_y, w, h, vrect, pad_x=0, pad_top=0, pad_bottom=32)
+        self._move_window(raw_x, raw_y)
 
     def _end_drag(self, _: tk.Event[Any]) -> None:
         self._dragging = False
-        self.root.update_idletasks()
-        screen_w = self.root.winfo_screenwidth()
-        screen_h = self.root.winfo_screenheight()
-        w = self.root.winfo_width()
-        h = self.root.winfo_height()
-        x = max(0, min(screen_w - w, self.root.winfo_x()))
-        y = max(0, min(screen_h - h - 32, self.root.winfo_y()))
-        self.root.geometry(f"+{x}+{y}")
-
+        w, h = self._widget_size()
+        cur_x = self.root.winfo_x()
+        cur_y = self.root.winfo_y()
         cfg = load_config()
+
+        if bool(cfg.get("widget_only_in_antigravity", True)) and self._last_ag_hwnd:
+            ag_rect = get_window_rect(self._last_ag_hwnd)
+            if ag_rect is not None:
+                x, y = clamp_inside_rect(cur_x, cur_y, w, h, ag_rect)
+                self._move_window(x, y)
+                _, _, right, bottom = ag_rect
+                cfg["widget_offset_right"] = max(10, right - (x + w))
+                cfg["widget_offset_bottom"] = max(10, bottom - (y + h))
+                self._last_dock_state = (ag_rect, w, h, x, y)
+                save_config(cfg)
+                return
+
+        vrect = get_virtual_screen_rect()
+        x, y = clamp_inside_rect(cur_x, cur_y, w, h, vrect, pad_x=0, pad_top=0, pad_bottom=32)
+        self._move_window(x, y)
         cfg["widget_x"] = x
         cfg["widget_y"] = y
         save_config(cfg)
@@ -463,8 +576,10 @@ class GravyVozFloatingWidget:
                 self._visible = False
             return
 
-        if fg_is_ag and cfg.get("widget_x") is None and cfg.get("widget_y") is None:
-            self._dock_to_antigravity_rect(fg_hwnd)
+        if only_ag and not self._dragging:
+            target_hwnd = fg_hwnd if fg_is_ag else self._last_ag_hwnd
+            if target_hwnd:
+                self._dock_inside_antigravity(target_hwnd, cfg)
 
         if not self._visible:
             self.root.deiconify()
@@ -534,14 +649,20 @@ class GravyVozFloatingWidget:
 
                 self.btn_engine.configure(text="🌐" if engine_name == "edge" else "⚡")
 
+                caption_toggled = False
                 if caption:
                     self.caption_label.configure(text=caption)
                     if not self._caption_visible:
                         self.caption_label.pack(fill="x", pady=(4, 0))
                         self._caption_visible = True
+                        caption_toggled = True
                 elif self._caption_visible:
                     self.caption_label.pack_forget()
                     self._caption_visible = False
+                    caption_toggled = True
+
+                if caption_toggled and bool(cfg.get("widget_only_in_antigravity", True)) and self._last_ag_hwnd:
+                    self._dock_inside_antigravity(self._last_ag_hwnd, cfg)
         except Exception as exc:
             append_log(f"floating_widget poll error: {exc!r}")
 
