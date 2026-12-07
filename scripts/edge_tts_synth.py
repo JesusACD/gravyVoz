@@ -70,9 +70,12 @@ def synthesize_edge_wav_bytes(
     text: str,
     voice: str = "es-MX-DaliaNeural",
     speed: float = 1.0,
+    volume: float = 1.0,
 ) -> bytes:
     sample_rate, pcm = synthesize_edge_pcm(text, voice=voice, speed=speed)
-    int16_pcm = (np.clip(pcm, -1.0, 1.0) * 32767.0).astype(np.int16)
+    gain = max(0.0, min(1.5, float(volume)))
+    scaled = np.clip(pcm * gain, -1.0, 1.0)
+    int16_pcm = (scaled * 32767.0).astype(np.int16)
     buf = io.BytesIO()
     with wave.open(buf, "wb") as wf:
         wf.setnchannels(1)

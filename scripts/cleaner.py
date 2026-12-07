@@ -254,3 +254,116 @@ def clean_for_speech(
         return ""
 
     return _truncate_at_sentence(cleaned, max_chars)
+
+
+_BOLD_LINE_RE = re.compile(r"^\s*\*\*([^*\r\n]{2,60})\*\*\s*:?\s*$")
+_BOLD_BULLET_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+\*\*([^*\r\n]{2,50})\*\*\s*(?:[:—–-]|$)")
+
+
+def _clean_section_label(raw: str, max_len: int = 38) -> str:
+    label = _LINK_RE.sub(r"\1", raw)
+    label = label.replace("**", "").replace("__", "").replace("`", "")
+    label = _HTML_TAG_RE.sub(" ", label)
+    label = _EMOJI_RE.sub(" ", label)
+    label = re.sub(r"\s+", " ", label).strip(" :-—–#")
+    if len(label) <= max_len:
+        return label
+    return label[: max_len - 1].rstrip() + "…"
+
+
+def clean_for_speech_segments(
+    text: str,
+    *,
+    max_chars: int = 3500,
+    announce_code_blocks: bool = True,
+) -> list[dict[str, str]]:
+    """Split Markdown into cleaned speech segments tagged with their section/block label."""
+    if not text or not text.strip():
+        return []
+
+    raw_sections: list[tuple[str, list[str]]] = []
+    current_label = ""
+    current_lines: list[str] = []
+    has_explicit_headings = False
+    in_fence = False
+
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+            current_lines.append(line)
+            continue
+
+        if not in_fence:
+            h_match = _HEADING_RE.match(line)
+            b_match = _BOLD_LINE_RE.match(line) if h_match is None else None
+            if h_match is not None or b_match is not None:
+                if current_lines:
+                    raw_sections.append((current_label, current_lines))
+                    current_lines = []
+                raw_title = h_match.group(1) if h_match is not None else b_match.group(1)
+                current_label = _clean_section_label(raw_title)
+                has_explicit_headings = True
+                current_lines.append(line)
+                continue
+
+        current_lines.append(line)
+
+    if current_lines:
+        raw_sections.append((current_label, current_lines))
+
+    # If there were no headings, split by blank-line paragraphs for subtle block reference
+    if not has_explicit_headings:
+        para_sections: list[tuple[str, list[str]]] = []
+        buf: list[str] = []
+        in_fence = False
+        for line in text.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("```"):
+                in_fence = not in_fence
+                buf.append(line)
+                continue
+            if not in_fence and not stripped:
+                if buf:
+                    para_sections.append(("", buf))
+                    buf = []
+                continue
+            buf.append(line)
+        if buf:
+            para_sections.append(("", buf))
+
+        labeled_paras: list[tuple[str, list[str]]] = []
+        multi = len(para_sections) > 1
+        for idx, (_, lines_block) in enumerate(para_sections, start=1):
+            first_non_empty = next((ln for ln in lines_block if ln.strip()), "")
+            bb = _BOLD_BULLET_RE.match(first_non_empty)
+            if bb:
+                label = _clean_section_label(bb.group(1))
+            elif multi:
+                label = f"Párrafo {idx}"
+            else:
+                label = ""
+            labeled_paras.append((label, lines_block))
+        raw_sections = labeled_paras
+
+    segments: list[dict[str, str]] = []
+    remaining = max(200, int(max_chars))
+    for label, lines_block in raw_sections:
+        if remaining <= 0:
+            break
+        block_raw = "\n".join(lines_block)
+        cleaned = clean_for_speech(
+            block_raw,
+            max_chars=max(200, remaining) if remaining >= 200 else 200,
+            announce_code_blocks=announce_code_blocks,
+        )
+        if not cleaned:
+            continue
+        if len(cleaned) > remaining:
+            cleaned = _truncate_at_sentence(cleaned, max(80, remaining))
+            segments.append({"section": label, "text": cleaned})
+            break
+        segments.append({"section": label, "text": cleaned})
+        remaining -= len(cleaned) + 1
+
+    return segments

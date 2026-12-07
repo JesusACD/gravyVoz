@@ -15,7 +15,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from audio_engine import AudioEngine
-from cleaner import clean_for_speech
+from cleaner import clean_for_speech_segments
 from config import VALID_ENGINES, load_config, load_state, save_config
 from edge_tts_synth import EDGE_SPANISH_VOICES
 from paths import (
@@ -221,11 +221,12 @@ def gravyvoz_control(
     elif act == "hide_widget":
         close_floating_widget()
     elif act == "play_text":
-        cleaned = clean_for_speech(
+        segments = clean_for_speech_segments(
             text,
             max_chars=int(cfg["max_chars"]),
             announce_code_blocks=bool(cfg["announce_code_blocks"]),
         )
+        cleaned = " ".join(s["text"] for s in segments).strip()
         if not cleaned:
             return _make_result(
                 "No hay texto legible para reproducir.",
@@ -241,6 +242,7 @@ def gravyvoz_control(
             voice=active_voice,
             speed=float(cfg["speed"]),
             meta={"source": "custom_text"},
+            segments=segments,
         )
     elif act in ("play_latest", "play_message"):
         resolved_path, messages = list_assistant_messages(preferred, limit=30)
@@ -267,11 +269,12 @@ def gravyvoz_control(
                 is_error=True,
             )
 
-        cleaned = clean_for_speech(
+        segments = clean_for_speech_segments(
             str(chosen["content"]),
             max_chars=int(cfg["max_chars"]),
             announce_code_blocks=bool(cfg["announce_code_blocks"]),
         )
+        cleaned = " ".join(s["text"] for s in segments).strip()
         if not cleaned:
             return _make_result(
                 "El mensaje seleccionado no contiene texto legible.",
@@ -291,6 +294,7 @@ def gravyvoz_control(
                 "step_index": chosen.get("step_index", -1),
                 "transcript_path": resolved_path or preferred,
             },
+            segments=segments,
         )
 
     if act == "replay":
@@ -311,6 +315,7 @@ def gravyvoz_update_config(
     enabled: bool | None = None,
     engine: str | None = None,
     speed: float | None = None,
+    volume: float | None = None,
     voice: str | None = None,
     edge_voice: str | None = None,
     max_chars: int | None = None,
@@ -337,6 +342,9 @@ def gravyvoz_update_config(
         cfg["engine"] = norm_engine
     if speed is not None:
         cfg["speed"] = max(0.5, min(2.5, float(speed)))
+    if volume is not None:
+        cfg["volume"] = max(0.0, min(1.5, float(volume)))
+        globals()["engine"].set_volume(cfg["volume"])
     if voice is not None and voice.strip():
         cfg["voice"] = voice.strip()
     if edge_voice is not None and edge_voice.strip():

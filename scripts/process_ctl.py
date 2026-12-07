@@ -160,6 +160,7 @@ def spawn_speaker(
     engine: str | None = None,
     voice: str | None = None,
     speed: float | None = None,
+    volume: float | None = None,
 ) -> None:
     """Stop any previous playback and launch speaker.py detached."""
     stop_playback()
@@ -176,6 +177,8 @@ def spawn_speaker(
         cmd.extend(["--voice", voice])
     if speed is not None:
         cmd.extend(["--speed", str(speed)])
+    if volume is not None:
+        cmd.extend(["--volume", str(volume)])
 
     subprocess.Popen(
         cmd,

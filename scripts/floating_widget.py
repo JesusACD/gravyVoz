@@ -95,6 +95,25 @@ def compute_docked_position(
     return clamp_inside_rect(raw_x, raw_y, w, h, rect)
 
 
+def build_karaoke_window(
+    text: str,
+    active_word_idx: int,
+    max_words: int = 12,
+) -> tuple[list[str], int, bool, bool]:
+    words = text.split()
+    if not words:
+        return ([], -1, False, False)
+    clamped = max(0, min(len(words) - 1, int(active_word_idx))) if active_word_idx >= 0 else 0
+    if len(words) <= max_words:
+        return (words, clamped if active_word_idx >= 0 else -1, False, False)
+
+    behind = min(4, max_words // 3)
+    start = max(0, min(len(words) - max_words, clamped - behind))
+    end = min(len(words), start + max_words)
+    rel_idx = (clamped - start) if active_word_idx >= 0 else -1
+    return (words[start:end], rel_idx, start > 0, end < len(words))
+
+
 def _enable_dpi_awareness() -> None:
     try:
         u32 = ctypes.windll.user32
@@ -252,7 +271,10 @@ class GravyVozFloatingWidget:
         self._last_ag_hwnd = 0
         self._last_dock_state: tuple[Any, ...] | None = None
         self._pulse_phase = False
+        self._pulse_ticks = 0
         self._caption_visible = False
+        self._volume_visible = False
+        self._syncing_volume_scale = False
         self._last_render_key: tuple[Any, ...] | None = None
 
         self.outer = tk.Frame(self.root, bg="#161922", padx=8, pady=6)
@@ -351,6 +373,24 @@ class GravyVozFloatingWidget:
         )
         self.btn_engine.pack(side="left", padx=(0, 4))
 
+        self.btn_volume = tk.Button(
+            self.row,
+            text="🔉",
+            command=self._on_toggle_volume_bar,
+            bg="#232836",
+            fg="#e2e8f0",
+            activebackground="#334155",
+            activeforeground="#ffffff",
+            relief="flat",
+            bd=0,
+            padx=6,
+            pady=3,
+            font=("Segoe UI", 9),
+            cursor="hand2",
+        )
+        self.btn_volume.pack(side="left", padx=(0, 4))
+        self.btn_volume.bind("<MouseWheel>", self._on_volume_wheel)
+
         self.btn_close = tk.Button(
             self.row,
             text="×",
@@ -368,16 +408,122 @@ class GravyVozFloatingWidget:
         )
         self.btn_close.pack(side="left")
 
-        self.caption_label = tk.Label(
-            self.outer,
-            text="",
-            fg="#94a3b8",
+        self.volume_frame = tk.Frame(self.outer, bg="#161922")
+        self.btn_vol_down = tk.Button(
+            self.volume_frame,
+            text="−",
+            command=lambda: self._step_volume(-0.1),
+            bg="#232836",
+            fg="#e2e8f0",
+            activebackground="#334155",
+            activeforeground="#ffffff",
+            relief="flat",
+            bd=0,
+            padx=6,
+            pady=1,
+            font=("Segoe UI", 9, "bold"),
+            cursor="hand2",
+        )
+        self.btn_vol_down.pack(side="left")
+
+        self.volume_scale = tk.Scale(
+            self.volume_frame,
+            from_=0,
+            to=150,
+            resolution=5,
+            orient="horizontal",
+            showvalue=False,
+            length=150,
+            sliderlength=12,
+            width=8,
             bg="#161922",
-            font=("Segoe UI", 8),
+            fg="#38bdf8",
+            troughcolor="#232836",
+            activebackground="#38bdf8",
+            highlightthickness=0,
+            bd=0,
+            command=self._on_volume_scale_changed,
+        )
+        self.volume_scale.pack(side="left", fill="x", expand=True, padx=6)
+        self.volume_scale.bind("<MouseWheel>", self._on_volume_wheel)
+
+        self.btn_vol_up = tk.Button(
+            self.volume_frame,
+            text="+",
+            command=lambda: self._step_volume(0.1),
+            bg="#232836",
+            fg="#e2e8f0",
+            activebackground="#334155",
+            activeforeground="#ffffff",
+            relief="flat",
+            bd=0,
+            padx=6,
+            pady=1,
+            font=("Segoe UI", 9, "bold"),
+            cursor="hand2",
+        )
+        self.btn_vol_up.pack(side="left")
+
+        self.volume_pct_label = tk.Label(
+            self.volume_frame,
+            text="100%",
+            fg="#93c5fd",
+            bg="#161922",
+            font=("Segoe UI", 8, "bold"),
+            width=5,
+            anchor="e",
+        )
+        self.volume_pct_label.pack(side="left", padx=(4, 0))
+
+        self.guide_frame = tk.Frame(self.outer, bg="#161922")
+        self.section_label = tk.Label(
+            self.guide_frame,
+            text="",
+            fg="#7dd3fc",
+            bg="#161922",
+            font=("Segoe UI", 8, "bold"),
             anchor="w",
             justify="left",
-            width=44,
+            padx=2,
         )
+        self.section_label.pack(fill="x", pady=(0, 1))
+        self.guide_text = tk.Text(
+            self.guide_frame,
+            height=2,
+            width=42,
+            wrap="word",
+            relief="flat",
+            bd=0,
+            highlightthickness=0,
+            bg="#161922",
+            fg="#cbd5e1",
+            padx=2,
+            pady=2,
+            font=("Segoe UI", 8),
+            cursor="arrow",
+            state="disabled",
+            takefocus=0,
+        )
+        self.guide_text.tag_configure("counter", foreground="#64748b", font=("Segoe UI", 8, "bold"))
+        self.guide_text.tag_configure("ellipsis", foreground="#475569")
+        self.guide_text.tag_configure("done", foreground="#64748b")
+        self.guide_text.tag_configure(
+            "active",
+            foreground="#f8fafc",
+            background="#1e3a5f",
+            font=("Segoe UI", 8, "bold"),
+        )
+        self.guide_text.tag_configure("next", foreground="#cbd5e1")
+        self.guide_text.pack(fill="x")
+
+        self.progress_canvas = tk.Canvas(
+            self.guide_frame,
+            height=2,
+            bg="#222736",
+            highlightthickness=0,
+            bd=0,
+        )
+        self.progress_canvas.pack(fill="x", pady=(3, 0))
 
         for drag_widget in (self.grip, self.dot):
             drag_widget.bind("<ButtonPress-1>", self._start_drag)
@@ -549,6 +695,70 @@ class GravyVozFloatingWidget:
         save_config(cfg)
         self._restore_ag_focus()
 
+    def _apply_volume(self, new_vol: float) -> None:
+        clamped = round(max(0.0, min(1.5, float(new_vol))), 2)
+        cfg = load_config()
+        cfg["volume"] = clamped
+        save_config(cfg)
+        send_mcp_command({"action": "set_volume", "volume": clamped})
+        pct = int(round(clamped * 100))
+        self.volume_pct_label.configure(text=f"{pct}%")
+        self.btn_volume.configure(text=self._volume_icon(clamped))
+
+    @staticmethod
+    def _volume_icon(vol: float) -> str:
+        if vol <= 0.01:
+            return "🔇"
+        if vol <= 0.45:
+            return "🔈"
+        if vol <= 1.05:
+            return "🔉"
+        return "🔊"
+
+    def _on_toggle_volume_bar(self) -> None:
+        cfg = load_config()
+        if self._volume_visible:
+            self.volume_frame.pack_forget()
+            self._volume_visible = False
+        else:
+            vol = float(cfg.get("volume", 1.0))
+            self._syncing_volume_scale = True
+            try:
+                self.volume_scale.set(int(round(vol * 100)))
+            finally:
+                self._syncing_volume_scale = False
+            self.volume_pct_label.configure(text=f"{int(round(vol * 100))}%")
+            if self._caption_visible:
+                self.volume_frame.pack(fill="x", pady=(4, 0), before=self.guide_frame)
+            else:
+                self.volume_frame.pack(fill="x", pady=(4, 0))
+            self._volume_visible = True
+        if bool(cfg.get("widget_only_in_antigravity", True)) and self._last_ag_hwnd:
+            self._dock_inside_antigravity(self._last_ag_hwnd, cfg)
+
+    def _on_volume_scale_changed(self, value: str) -> None:
+        if self._syncing_volume_scale:
+            return
+        try:
+            pct = float(value)
+        except ValueError:
+            return
+        self._apply_volume(pct / 100.0)
+
+    def _step_volume(self, delta: float) -> None:
+        cfg = load_config()
+        new_vol = max(0.0, min(1.5, float(cfg.get("volume", 1.0)) + delta))
+        self._syncing_volume_scale = True
+        try:
+            self.volume_scale.set(int(round(new_vol * 100)))
+        finally:
+            self._syncing_volume_scale = False
+        self._apply_volume(new_vol)
+
+    def _on_volume_wheel(self, event: tk.Event[Any]) -> None:
+        delta = 0.1 if getattr(event, "delta", 0) > 0 else -0.1
+        self._step_volume(delta)
+
     def _on_close(self) -> None:
         self.root.destroy()
 
@@ -586,7 +796,59 @@ class GravyVozFloatingWidget:
             self.root.attributes("-topmost", True)
             self._visible = True
 
+    def _render_karaoke_guide(
+        self,
+        chunk_idx: int,
+        total_chunks: int,
+        current_section: str,
+        current_text: str,
+        active_word: int,
+        overall_progress: float,
+    ) -> None:
+        if current_section:
+            header = (
+                f"§ {current_section} · {chunk_idx + 1}/{total_chunks}"
+                if total_chunks > 1
+                else f"§ {current_section}"
+            )
+        elif total_chunks > 0:
+            header = f"Lectura · {chunk_idx + 1}/{total_chunks}"
+        else:
+            header = ""
+        self.section_label.configure(text=header)
+
+        words, rel_idx, has_prefix, has_suffix = build_karaoke_window(
+            current_text, active_word, max_words=12
+        )
+        self.guide_text.configure(state="normal")
+        self.guide_text.delete("1.0", "end")
+        if has_prefix:
+            self.guide_text.insert("end", "… ", "ellipsis")
+        for i, word in enumerate(words):
+            if i > 0:
+                self.guide_text.insert("end", " ", "next")
+            if rel_idx < 0:
+                tag = "next"
+            elif i < rel_idx:
+                tag = "done"
+            elif i == rel_idx:
+                tag = "active"
+            else:
+                tag = "next"
+            self.guide_text.insert("end", word, tag)
+        if has_suffix:
+            self.guide_text.insert("end", " …", "ellipsis")
+        self.guide_text.configure(state="disabled")
+
+        self.progress_canvas.update_idletasks()
+        bar_w = max(self.progress_canvas.winfo_width(), 220)
+        fill_w = max(0, min(bar_w, int(bar_w * max(0.0, min(1.0, overall_progress)))))
+        self.progress_canvas.delete("all")
+        if fill_w > 0:
+            self.progress_canvas.create_rectangle(0, 0, fill_w, 2, fill="#38bdf8", outline="")
+
     def _poll(self) -> None:
+        next_delay = 220
         try:
             cfg = load_config()
             self._update_visibility(cfg)
@@ -601,14 +863,23 @@ class GravyVozFloatingWidget:
             status = str(live.get("status") or "idle")
             if not mcp_alive:
                 status = "playing" if standalone_playing else "idle"
+            if status == "playing":
+                next_delay = 120
 
             enabled = bool(cfg.get("enabled", True))
             engine_name = str(cfg.get("engine") or "piper")
+            volume_val = round(float(cfg.get("volume", 1.0)), 2)
             chunk_idx = int(live.get("chunk_index") or 0)
             total_chunks = int(live.get("total_chunks") or 0)
+            current_section = str(live.get("current_section") or "").strip()
             current_text = str(live.get("current_text") or "").strip()
+            active_word = int(live.get("active_word_index", -1))
+            overall_progress = float(live.get("overall_progress") or 0.0)
 
-            self._pulse_phase = not self._pulse_phase
+            self._pulse_ticks += 1
+            if self._pulse_ticks % 2 == 0:
+                self._pulse_phase = not self._pulse_phase
+
             if status == "playing":
                 dot_color = "#4ade80" if self._pulse_phase else "#16a34a"
             elif status == "paused":
@@ -618,13 +889,21 @@ class GravyVozFloatingWidget:
             else:
                 dot_color = "#64748b"
 
-            caption = ""
-            if status in ("playing", "paused") and current_text:
-                prefix = f"({chunk_idx + 1}/{total_chunks}) " if total_chunks > 0 else ""
-                full_line = (prefix + current_text).replace("\n", " ")
-                caption = full_line[:52] + ("…" if len(full_line) > 52 else "")
+            show_guide = status in ("playing", "paused") and bool(current_text)
+            guide_key = (
+                (
+                    chunk_idx,
+                    total_chunks,
+                    current_section,
+                    current_text,
+                    active_word,
+                    round(overall_progress, 2),
+                )
+                if show_guide
+                else None
+            )
 
-            render_key = (status, enabled, engine_name, dot_color, caption)
+            render_key = (status, enabled, engine_name, volume_val, dot_color, guide_key)
             if render_key != self._last_render_key:
                 self._last_render_key = render_key
                 self.dot.configure(fg=dot_color)
@@ -648,16 +927,32 @@ class GravyVozFloatingWidget:
                     self.btn_auto.configure(text="Auto OFF", bg="#2a1f26", fg="#f87171")
 
                 self.btn_engine.configure(text="🌐" if engine_name == "edge" else "⚡")
+                self.btn_volume.configure(text=self._volume_icon(volume_val))
+                vol_pct = int(round(volume_val * 100))
+                self.volume_pct_label.configure(text=f"{vol_pct}%")
+                if self._volume_visible and int(self.volume_scale.get()) != vol_pct:
+                    self._syncing_volume_scale = True
+                    try:
+                        self.volume_scale.set(vol_pct)
+                    finally:
+                        self._syncing_volume_scale = False
 
                 caption_toggled = False
-                if caption:
-                    self.caption_label.configure(text=caption)
+                if show_guide:
                     if not self._caption_visible:
-                        self.caption_label.pack(fill="x", pady=(4, 0))
+                        self.guide_frame.pack(fill="x", pady=(4, 0))
                         self._caption_visible = True
                         caption_toggled = True
+                    self._render_karaoke_guide(
+                        chunk_idx,
+                        total_chunks,
+                        current_section,
+                        current_text,
+                        active_word,
+                        overall_progress,
+                    )
                 elif self._caption_visible:
-                    self.caption_label.pack_forget()
+                    self.guide_frame.pack_forget()
                     self._caption_visible = False
                     caption_toggled = True
 
@@ -666,7 +961,7 @@ class GravyVozFloatingWidget:
         except Exception as exc:
             append_log(f"floating_widget poll error: {exc!r}")
 
-        self.root.after(200, self._poll)
+        self.root.after(next_delay, self._poll)
 
     def run(self) -> None:
         self.root.mainloop()

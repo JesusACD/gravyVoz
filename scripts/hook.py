@@ -8,7 +8,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from cleaner import clean_for_speech
+from cleaner import clean_for_speech_segments
 from config import load_config, load_state, save_state
 from paths import MCP_PID_FILE, PID_FILE, append_log
 from process_ctl import is_pid_running, send_mcp_command, spawn_speaker, stop_playback
@@ -82,11 +82,12 @@ def _speak_from_payload(payload: dict, *, action: str) -> None:
     ):
         return
 
-    cleaned = clean_for_speech(
+    segments = clean_for_speech_segments(
         raw_content,
         max_chars=int(cfg.get("max_chars", 3500)),
         announce_code_blocks=bool(cfg.get("announce_code_blocks", True)),
     )
+    cleaned = " ".join(s["text"] for s in segments).strip()
     if not cleaned:
         return
 
@@ -101,6 +102,7 @@ def _speak_from_payload(payload: dict, *, action: str) -> None:
         {
             "action": action,
             "text": cleaned,
+            "segments": segments,
             "engine": engine_name,
             "voice": voice_name,
             "speed": float(cfg.get("speed", 1.1)),
@@ -117,6 +119,7 @@ def _speak_from_payload(payload: dict, *, action: str) -> None:
             engine=engine_name,
             voice=voice_name,
             speed=float(cfg.get("speed", 1.1)),
+            volume=float(cfg.get("volume", 1.0)),
         )
 
 

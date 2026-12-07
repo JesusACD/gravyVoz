@@ -8,7 +8,7 @@ SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-from cleaner import clean_for_speech
+from cleaner import clean_for_speech, clean_for_speech_segments
 
 
 class TestCleaner(unittest.TestCase):
@@ -69,6 +69,34 @@ class TestCleaner(unittest.TestCase):
         out = clean_for_speech(raw, max_chars=140)
         self.assertLessEqual(len(out), 140)
         self.assertTrue(out.endswith("El resto continúa en el chat."))
+
+    def test_clean_for_speech_segments_tracks_headings_and_ignores_code_hashes(self) -> None:
+        raw = (
+            "### Qué se corrigió\n"
+            "Soporte multi-monitor listo.\n"
+            "```python\n"
+            "# comentario que no es titulo\n"
+            "x = 1\n"
+            "```\n"
+            "### Verificación\n"
+            "Todas las pruebas pasaron.\n"
+        )
+        segs = clean_for_speech_segments(raw)
+        self.assertEqual(len(segs), 2)
+        self.assertEqual(segs[0]["section"], "Qué se corrigió")
+        self.assertIn("bloque de código en Python", segs[0]["text"])
+        self.assertEqual(segs[1]["section"], "Verificación")
+        self.assertIn("Todas las pruebas pasaron.", segs[1]["text"])
+
+    def test_clean_for_speech_segments_labels_paragraphs_without_headings(self) -> None:
+        raw = (
+            "- **Motor local**: Piper funciona sin internet.\n\n"
+            "Segundo bloque normal de texto."
+        )
+        segs = clean_for_speech_segments(raw)
+        self.assertEqual(len(segs), 2)
+        self.assertEqual(segs[0]["section"], "Motor local")
+        self.assertEqual(segs[1]["section"], "Párrafo 2")
 
 
 if __name__ == "__main__":

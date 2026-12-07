@@ -79,6 +79,7 @@ def speak_text(
     engine_name: str | None = None,
     voice_name: str | None = None,
     speed: float | None = None,
+    volume: float | None = None,
 ) -> None:
     cfg = load_config()
     chosen_engine = str(engine_name or cfg.get("engine") or "piper").strip().lower()
@@ -87,6 +88,8 @@ def speak_text(
 
     chosen_speed = float(speed if speed is not None else cfg["speed"])
     chosen_speed = max(0.5, min(2.5, chosen_speed))
+    chosen_volume = float(volume if volume is not None else cfg.get("volume", 1.0))
+    chosen_volume = max(0.0, min(1.5, chosen_volume))
 
     piper_fallback_voice = str(cfg.get("voice") or "es_MX-claude-high")
     chosen_voice = voice_name or (
@@ -121,7 +124,7 @@ def speak_text(
         loaded_piper = PiperVoice.load(str(model_path))
         return loaded_piper
 
-    syn_config = SynthesisConfig(length_scale=1.0 / chosen_speed)
+    syn_config = SynthesisConfig(length_scale=1.0 / chosen_speed, volume=chosen_volume)
     audio_queue: queue.Queue[bytes | Exception | None] = queue.Queue(maxsize=2)
 
     def _producer() -> None:
@@ -130,7 +133,10 @@ def speak_text(
                 if chosen_engine == "edge":
                     try:
                         wav_bytes = synthesize_edge_wav_bytes(
-                            chunk, voice=chosen_voice, speed=chosen_speed
+                            chunk,
+                            voice=chosen_voice,
+                            speed=chosen_speed,
+                            volume=chosen_volume,
                         )
                     except Exception as exc:
                         append_log(f"speaker.py Edge fallback to Piper: {exc!r}")
@@ -177,6 +183,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--engine", choices=["piper", "edge"], default=None, help="TTS engine")
     parser.add_argument("--voice", default=None, help="Voice model name")
     parser.add_argument("--speed", type=float, default=None, help="Speech speed multiplier")
+    parser.add_argument("--volume", type=float, default=None, help="Volume multiplier (0.0 to 1.5)")
     args = parser.parse_args(argv)
 
     my_pid = os.getpid()
@@ -186,7 +193,13 @@ def main(argv: list[str] | None = None) -> int:
             text = Path(args.file).read_text(encoding="utf-8")
         else:
             text = args.text or ""
-        speak_text(text, engine_name=args.engine, voice_name=args.voice, speed=args.speed)
+        speak_text(
+            text,
+            engine_name=args.engine,
+            voice_name=args.voice,
+            speed=args.speed,
+            volume=args.volume,
+        )
         return 0
     except Exception as exc:
         append_log(f"speaker.py failed: {exc!r}")

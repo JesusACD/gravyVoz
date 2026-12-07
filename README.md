@@ -72,11 +72,16 @@ Escucha los avances y respuestas de tus chats con **Piper TTS 100% local** o **E
 Una píldora compacta, semitransparente y arrastrable (`always-on-top`) flota sobre Antigravity para que siempre sepas si **GravyVoz** está hablando y puedas controlarlo con un clic:
 
 ```text
-┌─────────────────────────────────────────────────────────────┐
-│  ⋮⋮ ●   [ ⏸ Pausar ]  [ ⏹ ]  [ Auto ON ]  [ ⚡ / 🌐 ]  [ × ] │
-│  (2/5) Todas las pruebas unitarias pasaron sin errores...   │
-└─────────────────────────────────────────────────────────────┘
+┌────────────────────────────────────────────────────────────────────┐
+│  ⋮⋮ ●  [ ⏸ Pausar ] [ ⏹ ] [ Auto ON ] [ ⚡ / 🌐 ] [ 🔉 ]   [ × ]  │
+│  § Verificación · 2/5                                              │
+│  Todas las [pruebas] unitarias pasaron sin errores en local...     │
+│  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░  │
+└────────────────────────────────────────────────────────────────────┘
 ```
+
+- **Guía de lectura en vivo**: muestra la sección actual (`§ Título · X/Y`), resalta la palabra en curso y avanza una línea de progreso de 2 px.
+- **Volumen en tiempo real (`🔉`)**: haz clic para desplegar el deslizador (`0%`–`150%`) o usa la **rueda del ratón** sobre el ícono para subir/bajar de 10% en 10% sin cortar la voz.
 
 | Indicador | Significado | Acción rápida |
 | :---: | :--- | :--- |

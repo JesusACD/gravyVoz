@@ -10,10 +10,15 @@ interface PlaybackState {
   status: "idle" | "playing" | "paused";
   chunk_index: number;
   total_chunks: number;
+  chunk_progress?: number;
+  overall_progress?: number;
+  active_word_index?: number;
   current_text: string;
+  current_section?: string;
   engine?: TtsEngine;
   voice: string;
   speed: number;
+  volume?: number;
   meta?: {
     source?: string;
     step_index?: number;
@@ -28,6 +33,7 @@ interface GravyConfig {
   voice: string;
   edge_voice: string;
   speed: number;
+  volume: number;
   max_chars: number;
   interrupt_on_new_prompt: boolean;
   announce_code_blocks: boolean;
@@ -73,6 +79,8 @@ const el = {
   btnEngineEdge: document.getElementById("btn-engine-edge") as HTMLButtonElement,
   speedRange: document.getElementById("speed-range") as HTMLInputElement,
   speedValue: document.getElementById("speed-value") as HTMLElement,
+  volumeRange: document.getElementById("volume-range") as HTMLInputElement,
+  volumeValue: document.getElementById("volume-value") as HTMLElement,
   voiceLabel: document.getElementById("voice-label") as HTMLLabelElement,
   voiceSelect: document.getElementById("voice-select") as HTMLSelectElement,
   btnDownloadVoice: document.getElementById("btn-download-voice") as HTMLButtonElement,
@@ -94,6 +102,7 @@ let lastRenderedEngine: TtsEngine | null = null;
 let pollTimer: number | undefined;
 let pollInFlight = false;
 let toastTimer: number | undefined;
+let volumeDebounceTimer: number | undefined;
 let voiceBeingDownloaded = false;
 
 const app = new App({ name: "GravyVoz", version: "0.3.0" }, {});
@@ -265,15 +274,46 @@ function renderSnapshot(snap: Snapshot): void {
 
   const total = pb.total_chunks || 0;
   const current = total > 0 ? Math.min(total, pb.chunk_index + 1) : 0;
-  el.progressLabel.textContent = `${current} / ${total}`;
-  const pct = total > 0 ? Math.round((current / total) * 100) : 0;
+  el.progressLabel.textContent =
+    pb.status !== "idle" && pb.current_section
+      ? `§ ${pb.current_section} · ${current} / ${total}`
+      : `${current} / ${total}`;
+  const pct =
+    pb.overall_progress !== undefined && pb.status !== "idle"
+      ? Math.round(Math.max(0, Math.min(1, pb.overall_progress)) * 100)
+      : total > 0
+        ? Math.round((current / total) * 100)
+        : 0;
   el.progressBar.style.width = `${pct}%`;
 
-  el.currentSentence.textContent =
-    pb.current_text ||
-    (pb.last_error
-      ? pb.last_error
-      : "Pulsa 'Leer última' o elige cualquier respuesta del chat.");
+  if (pb.status !== "idle" && pb.current_text) {
+    const words = pb.current_text.trim().split(/\s+/);
+    const activeIdx = pb.active_word_index ?? -1;
+    el.currentSentence.innerHTML = "";
+    words.forEach((word, idx) => {
+      if (idx > 0) {
+        el.currentSentence.appendChild(document.createTextNode(" "));
+      }
+      const span = document.createElement("span");
+      span.textContent = word;
+      if (activeIdx < 0) {
+        span.className = "gv-w-next";
+      } else if (idx < activeIdx) {
+        span.className = "gv-w-done";
+      } else if (idx === activeIdx) {
+        span.className = "gv-w-active";
+      } else {
+        span.className = "gv-w-next";
+      }
+      el.currentSentence.appendChild(span);
+    });
+  } else {
+    el.currentSentence.textContent =
+      pb.current_text ||
+      (pb.last_error
+        ? pb.last_error
+        : "Pulsa 'Leer última' o elige cualquier respuesta del chat.");
+  }
 
   const hasQueue = pb.status !== "idle" && total > 0;
   el.btnPrev.disabled = !hasQueue || pb.chunk_index <= 0;
@@ -293,6 +333,12 @@ function renderSnapshot(snap: Snapshot): void {
   }
   el.speedValue.textContent = `${Number(el.speedRange.value).toFixed(2)}x`;
 
+  const volPct = Math.round((cfg.volume ?? 1.0) * 100);
+  if (document.activeElement !== el.volumeRange) {
+    el.volumeRange.value = String(volPct);
+  }
+  el.volumeValue.textContent = `${Number(el.volumeRange.value)}%`;
+
   renderVoices(snap);
   renderMessages(snap);
   scheduleNextPoll();
@@ -303,7 +349,7 @@ function scheduleNextPoll(): void {
     window.clearTimeout(pollTimer);
   }
   if (document.hidden) return;
-  const delay = latestSnapshot?.playback.status === "playing" ? 500 : 2500;
+  const delay = latestSnapshot?.playback.status === "playing" ? 250 : 2500;
   pollTimer = window.setTimeout(() => {
     void refreshState(false);
   }, delay);
@@ -387,6 +433,26 @@ el.speedRange.addEventListener("input", () => {
 
 el.speedRange.addEventListener("change", () => {
   void updateConfig({ speed: Number(el.speedRange.value) });
+});
+
+el.volumeRange.addEventListener("input", () => {
+  const pct = Number(el.volumeRange.value);
+  el.volumeValue.textContent = `${pct}%`;
+  if (volumeDebounceTimer !== undefined) {
+    window.clearTimeout(volumeDebounceTimer);
+  }
+  volumeDebounceTimer = window.setTimeout(() => {
+    void updateConfig({ volume: pct / 100 });
+  }, 120);
+});
+
+el.volumeRange.addEventListener("change", () => {
+  if (volumeDebounceTimer !== undefined) {
+    window.clearTimeout(volumeDebounceTimer);
+  }
+  const pct = Number(el.volumeRange.value);
+  el.volumeValue.textContent = `${pct}%`;
+  void updateConfig({ volume: pct / 100 });
 });
 
 el.btnEnginePiper.addEventListener("click", () => {

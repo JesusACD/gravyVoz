@@ -91,6 +91,7 @@ def _cmd_status(_: argparse.Namespace) -> int:
         "edge_voice": cfg["edge_voice"],
         "voice_installed": find_voice_model(cfg["voice"]) is not None,
         "speed": cfg["speed"],
+        "volume": cfg["volume"],
         "max_chars": cfg["max_chars"],
         "interrupt_on_new_prompt": cfg["interrupt_on_new_prompt"],
         "announce_code_blocks": cfg["announce_code_blocks"],
@@ -190,6 +191,12 @@ def _cmd_config(args: argparse.Namespace) -> int:
     if args.speed is not None:
         cfg["speed"] = max(0.5, min(2.5, float(args.speed)))
         changed = True
+    if args.volume is not None:
+        raw_vol = float(args.volume)
+        if raw_vol > 1.5:
+            raw_vol = raw_vol / 100.0
+        cfg["volume"] = max(0.0, min(1.5, raw_vol))
+        changed = True
     if args.max_chars is not None:
         cfg["max_chars"] = max(200, int(args.max_chars))
         changed = True
@@ -211,6 +218,8 @@ def _cmd_config(args: argparse.Namespace) -> int:
 
     if changed:
         save_config(cfg)
+    if args.volume is not None:
+        send_mcp_command({"action": "set_volume", "volume": cfg["volume"]})
     if args.floating_widget is True:
         launch_floating_widget()
     elif args.floating_widget is False:
@@ -289,6 +298,7 @@ def main(argv: list[str] | None = None) -> int:
     cfg_p.add_argument("--voice", default=None, help="Nombre del modelo de voz Piper (.onnx)")
     cfg_p.add_argument("--edge-voice", default=None, help="Nombre de la voz neural de Edge TTS")
     cfg_p.add_argument("--speed", type=float, default=None, help="Velocidad de lectura (0.5 a 2.5)")
+    cfg_p.add_argument("--volume", type=float, default=None, help="Volumen (0.0 a 1.5, o porcentaje 0 a 150)")
     cfg_p.add_argument("--max-chars", type=int, default=None, help="Máximo de caracteres por respuesta")
     cfg_p.add_argument("--interrupt", type=_parse_bool, default=None, help="Interrumpir al enviar nuevo prompt (true/false)")
     cfg_p.add_argument("--announce-code", type=_parse_bool, default=None, help="Anunciar bloques de código (true/false)")

@@ -5,13 +5,14 @@ from concurrent.futures import Future, ThreadPoolExecutor
 import json
 import os
 import threading
+import time
 from typing import Any
 
 import numpy as np
 import sounddevice as sd
 from piper_tts import PiperVoice, SynthesisConfig
 
-from cleaner import clean_for_speech
+from cleaner import clean_for_speech, clean_for_speech_segments
 from config import load_config, load_state
 from edge_tts_synth import synthesize_edge_pcm
 from paths import (
@@ -29,6 +30,54 @@ from transcript import extract_last_assistant_reply, list_assistant_messages
 _MAX_QUEUED_CHUNKS = 20
 
 
+def estimate_active_word_index(text: str, progress: float) -> int:
+    words = text.split()
+    if not words:
+        return -1
+    clamped = max(0.0, min(1.0, float(progress)))
+    weights: list[int] = []
+    for word in words:
+        w = len(word) + 2
+        if word.endswith((",", ";", ":")):
+            w += 3
+        elif word.endswith((".", "!", "?", "…")):
+            w += 5
+        weights.append(w)
+
+    total = sum(weights)
+    if total <= 0:
+        return 0
+    target = clamped * total
+    acc = 0
+    for idx, w in enumerate(weights):
+        acc += w
+        if target <= acc:
+            return idx
+    return len(words) - 1
+
+
+def _expand_segments_to_chunks(
+    text: str,
+    segments: list[dict[str, str]] | None,
+) -> tuple[list[str], list[str]]:
+    if segments:
+        out_chunks: list[str] = []
+        out_sections: list[str] = []
+        for seg in segments:
+            if not isinstance(seg, dict):
+                continue
+            seg_text = str(seg.get("text") or "").strip()
+            seg_section = str(seg.get("section") or "").strip()
+            for part in chunk_text(seg_text):
+                out_chunks.append(part)
+                out_sections.append(seg_section)
+        if out_chunks:
+            return out_chunks, out_sections
+
+    plain_chunks = chunk_text(text)
+    return plain_chunks, [""] * len(plain_chunks)
+
+
 class AudioEngine:
     """Thread-safe streaming TTS engine (Piper local + Edge TTS) with Pause/Resume/Stop/Skip."""
 
@@ -38,12 +87,16 @@ class AudioEngine:
 
         self._status: str = "idle"  # idle | playing | paused
         self._chunks: list[str] = []
+        self._chunk_sections: list[str] = []
         self._chunk_index: int = 0
         self._total_chunks: int = 0
+        self._chunk_progress: float = 0.0
         self._current_text: str = ""
+        self._current_section: str = ""
         self._active_engine: str = "piper"
         self._active_voice: str = ""
         self._active_speed: float = 1.1
+        self._volume: float = float(load_config().get("volume", 1.0))
         self._meta: dict[str, Any] = {}
         self._last_error: str = ""
 
@@ -154,8 +207,9 @@ class AudioEngine:
         voice: str | None = None,
         speed: float | None = None,
         meta: dict[str, Any] | None = None,
+        segments: list[dict[str, str]] | None = None,
     ) -> dict[str, Any]:
-        chunks = chunk_text(text)
+        chunks, sections = _expand_segments_to_chunks(text, segments)
         if not chunks:
             return self.stop()
 
@@ -172,6 +226,7 @@ class AudioEngine:
         chosen_speed = max(
             0.5, min(2.5, float(speed if speed is not None else cfg.get("speed", 1.1)))
         )
+        chosen_volume = max(0.0, min(1.5, float(cfg.get("volume", 1.0))))
 
         try:
             SPEECH_FILE.parent.mkdir(parents=True, exist_ok=True)
@@ -198,12 +253,16 @@ class AudioEngine:
 
             self._status = "playing"
             self._chunks = list(chunks)
+            self._chunk_sections = list(sections)
             self._chunk_index = 0
             self._total_chunks = len(self._chunks)
+            self._chunk_progress = 0.0
             self._current_text = self._chunks[0]
+            self._current_section = self._chunk_sections[0] if self._chunk_sections else ""
             self._active_engine = chosen_engine
             self._active_voice = chosen_voice
             self._active_speed = chosen_speed
+            self._volume = chosen_volume
             self._meta = dict(meta or {})
             self._last_error = ""
 
@@ -233,9 +292,10 @@ class AudioEngine:
         voice: str | None = None,
         speed: float | None = None,
         meta: dict[str, Any] | None = None,
+        segments: list[dict[str, str]] | None = None,
     ) -> dict[str, Any]:
         """Append chunks to active same-conversation playback, or start playing if idle."""
-        new_chunks = chunk_text(text)
+        new_chunks, new_sections = _expand_segments_to_chunks(text, segments)
         if not new_chunks:
             return self.get_state()
 
@@ -252,8 +312,10 @@ class AudioEngine:
             if is_active:
                 remaining_capacity = max(0, _MAX_QUEUED_CHUNKS - len(self._chunks))
                 if remaining_capacity > 0:
-                    added = new_chunks[:remaining_capacity]
-                    self._chunks.extend(added)
+                    added_chunks = new_chunks[:remaining_capacity]
+                    added_sections = new_sections[:remaining_capacity]
+                    self._chunks.extend(added_chunks)
+                    self._chunk_sections.extend(added_sections)
                     self._total_chunks = len(self._chunks)
                     if meta:
                         self._meta.update(meta)
@@ -266,6 +328,7 @@ class AudioEngine:
             voice=voice,
             speed=speed,
             meta=meta,
+            segments=segments,
         )
 
     def _playback_loop(
@@ -308,7 +371,11 @@ class AudioEngine:
                     chunk_text_item = self._chunks[idx]
                     self._chunk_index = idx
                     self._total_chunks = len(self._chunks)
+                    self._chunk_progress = 0.0
                     self._current_text = chunk_text_item
+                    self._current_section = (
+                        self._chunk_sections[idx] if idx < len(self._chunk_sections) else ""
+                    )
                     next_exists = idx + 1 < len(self._chunks)
                     next_text = self._chunks[idx + 1] if next_exists else ""
 
@@ -350,6 +417,7 @@ class AudioEngine:
                 offset = 0
                 total_frames = pcm.shape[0]
                 stream: sd.OutputStream | None = None
+                last_persist = time.monotonic()
 
                 try:
                     while offset < total_frames:
@@ -393,9 +461,20 @@ class AudioEngine:
                             stream.start()
 
                         end = min(total_frames, offset + slice_frames)
-                        block = pcm[offset:end].reshape(-1, 1)
+                        with self._lock:
+                            gain = self._volume
+                        block = np.clip(pcm[offset:end] * gain, -1.0, 1.0).astype(
+                            np.float32, copy=False
+                        ).reshape(-1, 1)
                         stream.write(block)
                         offset = end
+                        with self._lock:
+                            if gen == self._generation:
+                                self._chunk_progress = min(1.0, offset / total_frames)
+                        now = time.monotonic()
+                        if now - last_persist >= 0.12:
+                            last_persist = now
+                            self._persist_live_state()
                 finally:
                     if stream is not None:
                         try:
@@ -420,13 +499,16 @@ class AudioEngine:
                     self._status = "idle"
                     self._chunk_index = 0
                     self._total_chunks = 0
+                    self._chunk_progress = 0.0
                     self._current_text = ""
+                    self._current_section = ""
             self._persist_live_state()
         except Exception as exc:
             append_log(f"AudioEngine playback error: {exc!r}")
             with self._lock:
                 if gen == self._generation:
                     self._status = "idle"
+                    self._chunk_progress = 0.0
                     self._last_error = str(exc)
             self._persist_live_state()
         finally:
@@ -464,9 +546,12 @@ class AudioEngine:
             prev_thread = self._stop_current_thread_locked()
             self._status = "idle"
             self._chunks = []
+            self._chunk_sections = []
             self._chunk_index = 0
             self._total_chunks = 0
+            self._chunk_progress = 0.0
             self._current_text = ""
+            self._current_section = ""
             self._seek_target = None
 
         if (
@@ -484,21 +569,48 @@ class AudioEngine:
                 target = max(0, min(self._total_chunks - 1, self._chunk_index + delta))
                 self._seek_target = target
                 self._chunk_index = target
+                self._chunk_progress = 0.0
                 self._current_text = self._chunks[target]
+                self._current_section = (
+                    self._chunk_sections[target] if target < len(self._chunk_sections) else ""
+                )
                 self._wake_event.set()
+        self._persist_live_state()
+        return self.get_state()
+
+    def set_volume(self, volume: float) -> dict[str, Any]:
+        clamped = max(0.0, min(1.5, float(volume)))
+        with self._lock:
+            self._volume = clamped
         self._persist_live_state()
         return self.get_state()
 
     def get_state(self) -> dict[str, Any]:
         with self._lock:
+            chunk_prog = round(self._chunk_progress, 3) if self._status in ("playing", "paused") else 0.0
+            overall = (
+                round((self._chunk_index + chunk_prog) / self._total_chunks, 3)
+                if self._status in ("playing", "paused") and self._total_chunks > 0
+                else 0.0
+            )
+            active_word = (
+                estimate_active_word_index(self._current_text, chunk_prog)
+                if self._status in ("playing", "paused")
+                else -1
+            )
             return {
                 "status": self._status,
                 "chunk_index": self._chunk_index,
                 "total_chunks": self._total_chunks,
+                "chunk_progress": chunk_prog,
+                "overall_progress": max(0.0, min(1.0, overall)),
+                "active_word_index": active_word,
                 "current_text": self._current_text,
+                "current_section": self._current_section,
                 "engine": self._active_engine,
                 "voice": self._active_voice,
                 "speed": self._active_speed,
+                "volume": round(self._volume, 2),
                 "meta": dict(self._meta),
                 "last_error": self._last_error,
             }
@@ -518,11 +630,12 @@ class AudioEngine:
             if extracted:
                 chosen_step, chosen_content = extracted
 
-        cleaned = clean_for_speech(
+        segments = clean_for_speech_segments(
             chosen_content,
             max_chars=int(cfg["max_chars"]),
             announce_code_blocks=bool(cfg["announce_code_blocks"]),
         )
+        cleaned = " ".join(s["text"] for s in segments).strip()
         if not cleaned:
             return self.replay_last()
 
@@ -542,6 +655,7 @@ class AudioEngine:
                 "step_index": chosen_step,
                 "transcript_path": resolved_path or preferred,
             },
+            segments=segments,
         )
 
     def replay_last(self) -> dict[str, Any]:
@@ -599,9 +713,17 @@ class AudioEngine:
                     voice=cmd.get("voice") or None,
                     speed=cmd.get("speed"),
                     meta=meta,
+                    segments=cmd.get("segments") if isinstance(cmd.get("segments"), list) else None,
                 )
         elif action == "play_latest":
             self.play_latest(str(cmd.get("transcript_path") or ""))
+        elif action == "set_volume":
+            raw_vol = cmd.get("volume")
+            if raw_vol is not None:
+                try:
+                    self.set_volume(float(raw_vol))
+                except (TypeError, ValueError):
+                    pass
         elif action == "stop":
             self.stop()
         elif action == "pause":

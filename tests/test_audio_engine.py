@@ -15,7 +15,7 @@ SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-from audio_engine import AudioEngine
+from audio_engine import AudioEngine, estimate_active_word_index
 from edge_tts_synth import speed_to_edge_rate
 from transcript import find_latest_transcript_path, list_assistant_messages
 
@@ -447,6 +447,129 @@ class TestAudioEngineAndTranscript(unittest.TestCase):
         self.assertEqual((cx, cy), (1930, 36))
         cx2, cy2 = clamp_inside_rect(5000, 2000, w, h, mon2_rect)
         self.assertEqual((cx2, cy2), (3840 - w - 10, 1080 - h - 10))
+
+    def test_word_progress_estimator_and_karaoke_window(self) -> None:
+        from floating_widget import build_karaoke_window
+
+        self.assertEqual(estimate_active_word_index("", 0.5), -1)
+        self.assertEqual(estimate_active_word_index("Hola mundo de prueba.", 0.0), 0)
+        self.assertEqual(estimate_active_word_index("Hola mundo de prueba.", 1.0), 3)
+        mid = estimate_active_word_index("Primera oración larga, segunda parte final.", 0.5)
+        self.assertTrue(1 <= mid <= 4)
+
+        # Short text fits without ellipses
+        words, rel, pre, suf = build_karaoke_window("Uno dos tres cuatro", 2, max_words=12)
+        self.assertEqual(words, ["Uno", "dos", "tres", "cuatro"])
+        self.assertEqual(rel, 2)
+        self.assertFalse(pre)
+        self.assertFalse(suf)
+
+        # Long text produces sliding window with prefix/suffix ellipses
+        long_text = " ".join(f"pal{i}" for i in range(25))
+        w2, rel2, pre2, suf2 = build_karaoke_window(long_text, 12, max_words=10)
+        self.assertEqual(len(w2), 10)
+        self.assertTrue(pre2)
+        self.assertTrue(suf2)
+        self.assertEqual(w2[rel2], "pal12")
+
+    def test_audio_engine_get_state_includes_word_and_overall_progress(self) -> None:
+        engine = AudioEngine()
+
+        def fake_load_voice(voice_name: str):
+            return voice_name or "es_MX-claude-high", object()
+
+        def fake_synth(voice, text: str, speed: float):
+            return 22050, np.zeros(int(22050 * 0.3), dtype=np.float32)
+
+        with (
+            mock.patch.object(engine, "_load_voice", side_effect=fake_load_voice),
+            mock.patch.object(engine, "_synthesize_piper_chunk", side_effect=fake_synth),
+            mock.patch("audio_engine.sd.OutputStream", side_effect=_FakeStream),
+        ):
+            engine.play_text(
+                "Primera palabra segunda tercera cuarta quinta sexta.",
+                engine="piper",
+                voice="es_MX-claude-high",
+                speed=1.0,
+            )
+            time.sleep(0.08)
+            st = engine.pause()
+            self.assertIn("chunk_progress", st)
+            self.assertIn("overall_progress", st)
+            self.assertIn("active_word_index", st)
+            self.assertGreaterEqual(st["active_word_index"], 0)
+            self.assertGreaterEqual(st["overall_progress"], 0.0)
+            self.assertLessEqual(st["overall_progress"], 1.0)
+            stopped = engine.stop()
+            self.assertEqual(stopped["active_word_index"], -1)
+            self.assertEqual(stopped["overall_progress"], 0.0)
+
+    def test_audio_engine_tracks_current_section_across_segments(self) -> None:
+        engine = AudioEngine()
+
+        def fake_load_voice(voice_name: str):
+            return voice_name or "es_MX-claude-high", object()
+
+        def fake_synth(voice, text: str, speed: float):
+            return 22050, np.zeros(int(22050 * 0.25), dtype=np.float32)
+
+        segments = [
+            {"section": "Resumen", "text": "Primer bloque de prueba."},
+            {"section": "Verificación", "text": "Segundo bloque de prueba."},
+        ]
+        with (
+            mock.patch.object(engine, "_load_voice", side_effect=fake_load_voice),
+            mock.patch.object(engine, "_synthesize_piper_chunk", side_effect=fake_synth),
+            mock.patch("audio_engine.sd.OutputStream", side_effect=_FakeStream),
+        ):
+            st = engine.play_text(
+                "Primer bloque de prueba. Segundo bloque de prueba.",
+                engine="piper",
+                voice="es_MX-claude-high",
+                segments=segments,
+            )
+            self.assertEqual(st["current_section"], "Resumen")
+            self.assertEqual(st["total_chunks"], 2)
+
+            skipped = engine.skip(1)
+            self.assertEqual(skipped["current_section"], "Verificación")
+            stopped = engine.stop()
+            self.assertEqual(stopped["current_section"], "")
+
+    def test_audio_engine_live_volume_and_clamping(self) -> None:
+        engine = AudioEngine()
+        st_low = engine.set_volume(-0.5)
+        self.assertEqual(st_low["volume"], 0.0)
+        st_high = engine.set_volume(2.5)
+        self.assertEqual(st_high["volume"], 1.5)
+
+        written: list[np.ndarray] = []
+
+        class _CaptureStream(_FakeStream):
+            def write(self, data: np.ndarray) -> None:
+                written.append(data.copy())
+
+        def fake_load_voice(voice_name: str):
+            return voice_name or "es_MX-claude-high", object()
+
+        def fake_synth(voice, text: str, speed: float):
+            return 22050, np.full(1024, 0.5, dtype=np.float32)
+
+        with (
+            mock.patch.object(engine, "_load_voice", side_effect=fake_load_voice),
+            mock.patch.object(engine, "_synthesize_piper_chunk", side_effect=fake_synth),
+            mock.patch("audio_engine.sd.OutputStream", side_effect=_CaptureStream),
+            mock.patch("audio_engine.load_config", return_value={"engine": "piper", "voice": "es_MX-claude-high", "speed": 1.0, "volume": 0.4}),
+        ):
+            engine.play_text("Prueba de volumen.", engine="piper", voice="es_MX-claude-high")
+            time.sleep(0.1)
+            engine.stop()
+
+        self.assertTrue(len(written) > 0)
+        self.assertAlmostEqual(float(written[0][0, 0]), 0.2, places=3)
+
+        engine.handle_ipc_command({"action": "set_volume", "volume": 0.75})
+        self.assertEqual(engine.get_state()["volume"], 0.75)
 
 
 if __name__ == "__main__":

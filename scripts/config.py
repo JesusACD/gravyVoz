@@ -14,6 +14,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "voice": "es_MX-claude-high",
     "edge_voice": "es-MX-DaliaNeural",
     "speed": 1.1,
+    "volume": 1.0,
     "max_chars": 3500,
     "interrupt_on_new_prompt": True,
     "announce_code_blocks": True,
@@ -67,6 +68,10 @@ def load_config() -> dict[str, Any]:
         cfg["speed"] = max(0.5, min(2.5, float(cfg.get("speed", DEFAULT_CONFIG["speed"]))))
     except (TypeError, ValueError):
         cfg["speed"] = DEFAULT_CONFIG["speed"]
+    try:
+        cfg["volume"] = max(0.0, min(1.5, float(cfg.get("volume", DEFAULT_CONFIG["volume"]))))
+    except (TypeError, ValueError):
+        cfg["volume"] = DEFAULT_CONFIG["volume"]
     try:
         cfg["max_chars"] = max(200, int(cfg.get("max_chars", DEFAULT_CONFIG["max_chars"])))
     except (TypeError, ValueError):
