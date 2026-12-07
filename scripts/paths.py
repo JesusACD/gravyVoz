@@ -32,6 +32,7 @@ UI_DIST_HTML: Path = PLUGIN_ROOT / "ui" / "dist" / "app.html"
 ANTIGRAVITY_BRAIN_DIR: Path = Path.home() / ".gemini" / "antigravity" / "brain"
 
 CONFIG_FILE: Path = PLUGIN_DATA / "config.json"
+PRONUNCIATION_FILE: Path = PLUGIN_DATA / "pronunciation.json"
 STATE_FILE: Path = PLUGIN_DATA / "state.json"
 LIVE_STATE_FILE: Path = PLUGIN_DATA / "live_state.json"
 PID_FILE: Path = PLUGIN_DATA / "player.pid"

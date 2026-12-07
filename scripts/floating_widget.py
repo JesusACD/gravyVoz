@@ -6,6 +6,7 @@ from ctypes import wintypes
 import json
 import os
 import sys
+import threading
 import tkinter as tk
 from pathlib import Path
 from typing import Any
@@ -14,7 +15,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from cleaner import clean_for_speech
+from cleaner import clean_for_speech_segments
 from config import load_config, load_state, save_config
 from paths import LIVE_STATE_FILE, WIDGET_PID_FILE, append_log
 from process_ctl import (
@@ -35,6 +36,20 @@ _DWMWCP_ROUND = 2
 _SWP_NOSIZE = 0x0001
 _SWP_NOZORDER = 0x0004
 _SWP_NOACTIVATE = 0x0010
+
+_MOD_ALT = 0x0001
+_MOD_CONTROL = 0x0002
+_MOD_NOREPEAT = 0x4000
+_WM_HOTKEY = 0x0312
+_WM_QUIT = 0x0012
+_HOTKEY_SPECS: tuple[tuple[int, int, int, str], ...] = (
+    (1, _MOD_CONTROL | _MOD_ALT | _MOD_NOREPEAT, 0x20, "play_pause"),  # Ctrl+Alt+Space
+    (2, _MOD_CONTROL | _MOD_ALT | _MOD_NOREPEAT, 0x53, "stop"),        # Ctrl+Alt+S
+    (3, _MOD_CONTROL | _MOD_ALT | _MOD_NOREPEAT, 0x25, "prev"),        # Ctrl+Alt+Left
+    (4, _MOD_CONTROL | _MOD_ALT | _MOD_NOREPEAT, 0x27, "next"),        # Ctrl+Alt+Right
+    (5, _MOD_CONTROL | _MOD_ALT | _MOD_NOREPEAT, 0x26, "vol_up"),      # Ctrl+Alt+Up
+    (6, _MOD_CONTROL | _MOD_ALT | _MOD_NOREPEAT, 0x28, "vol_down"),    # Ctrl+Alt+Down
+)
 
 # Antigravity obsidian-carbon design tokens
 _THEME = {
@@ -93,6 +108,20 @@ def should_show_widget(
     if fg_is_self and ag_still_visible:
         return True
     return False
+
+
+def is_hotkey_allowed(
+    *,
+    hotkeys_enabled: bool,
+    only_in_antigravity: bool,
+    fg_is_antigravity: bool,
+    fg_is_self: bool,
+) -> bool:
+    if not hotkeys_enabled:
+        return False
+    if not only_in_antigravity:
+        return True
+    return fg_is_antigravity or fg_is_self
 
 
 def clamp_inside_rect(
@@ -299,6 +328,7 @@ def _read_live_state() -> dict[str, Any]:
         "current_section": "",
         "engine": "piper",
         "voice": "",
+        "lang": "es",
     }
     if not LIVE_STATE_FILE.is_file():
         return default
@@ -338,6 +368,9 @@ class GravyVozFloatingWidget:
         self._syncing_volume_scale = False
         self._last_render_key: tuple[Any, ...] | None = None
         self._hover_colors: dict[tk.Widget, tuple[str, str, str, str]] = {}
+        self._hotkey_thread: threading.Thread | None = None
+        self._hotkey_tid: int = 0
+        self._hotkeys_active = False
 
         self.outer = tk.Frame(self.root, bg=bg, padx=10, pady=7)
         self.outer.pack(fill="both", expand=True)
@@ -412,6 +445,20 @@ class GravyVozFloatingWidget:
             font=("Segoe UI", 8, "bold"),
         )
         self.btn_auto.pack(side="left", padx=(0, 4))
+
+        self.btn_brief = self._make_pill_button(
+            self.row,
+            text="Breve",
+            command=self._on_toggle_brief,
+            bg=bg,
+            hover_bg=_THEME["ghost_hover"],
+            fg=_THEME["text_muted"],
+            hover_fg=_THEME["text_secondary"],
+            padx=7,
+            pady=4,
+            font=("Segoe UI", 8, "bold"),
+        )
+        self.btn_brief.pack(side="left", padx=(0, 4))
 
         self.btn_engine = self._make_pill_button(
             self.row,
@@ -792,11 +839,14 @@ class GravyVozFloatingWidget:
             extracted = extract_last_assistant_reply(transcript_path)
             if extracted:
                 content = extracted[1]
-        cleaned = clean_for_speech(
+        segments = clean_for_speech_segments(
             content,
             max_chars=int(cfg["max_chars"]),
             announce_code_blocks=bool(cfg["announce_code_blocks"]),
+            brief=bool(cfg.get("brief_mode", False)),
+            brief_threshold_chars=int(cfg.get("brief_threshold_chars", 600)),
         )
+        cleaned = "\n".join(seg["text"] for seg in segments if seg.get("text"))
         if not cleaned:
             return
         engine_name = str(cfg.get("engine") or "piper")
@@ -846,6 +896,105 @@ class GravyVozFloatingWidget:
         cfg["engine"] = "edge" if current == "piper" else "piper"
         save_config(cfg)
         self._restore_ag_focus()
+
+    def _on_toggle_brief(self) -> None:
+        cfg = load_config()
+        cfg["brief_mode"] = not bool(cfg.get("brief_mode", False))
+        save_config(cfg)
+        self._restore_ag_focus()
+
+    def _sync_hotkey_listener(self, should_enable: bool) -> None:
+        if should_enable and not self._hotkeys_active:
+            self._start_hotkey_listener()
+        elif not should_enable and self._hotkeys_active:
+            self._stop_hotkey_listener()
+
+    def _start_hotkey_listener(self) -> None:
+        if self._hotkey_thread and self._hotkey_thread.is_alive():
+            self._hotkeys_active = True
+            return
+        self._hotkeys_active = True
+        self._hotkey_tid = 0
+        self._hotkey_thread = threading.Thread(
+            target=self._hotkey_loop,
+            name="GravyVozHotkeys",
+            daemon=True,
+        )
+        self._hotkey_thread.start()
+
+    def _stop_hotkey_listener(self) -> None:
+        self._hotkeys_active = False
+        tid = self._hotkey_tid
+        if tid:
+            try:
+                ctypes.windll.user32.PostThreadMessageW(tid, _WM_QUIT, 0, 0)
+            except Exception:
+                pass
+        thread = self._hotkey_thread
+        if thread and thread.is_alive():
+            thread.join(timeout=0.5)
+        self._hotkey_thread = None
+        self._hotkey_tid = 0
+
+    def _hotkey_loop(self) -> None:
+        u32 = ctypes.windll.user32
+        k32 = ctypes.windll.kernel32
+        self._hotkey_tid = int(k32.GetCurrentThreadId())
+        registered: dict[int, str] = {}
+        try:
+            for hk_id, mods, vk, action in _HOTKEY_SPECS:
+                if u32.RegisterHotKey(None, hk_id, mods, vk):
+                    registered[hk_id] = action
+            if not registered:
+                return
+            msg = wintypes.MSG()
+            while self._hotkeys_active:
+                res = u32.GetMessageW(ctypes.byref(msg), None, 0, 0)
+                if res <= 0:
+                    break
+                if msg.message == _WM_HOTKEY:
+                    action = registered.get(int(msg.wParam))
+                    if action:
+                        try:
+                            self.root.after(0, self._dispatch_hotkey, action)
+                        except tk.TclError:
+                            break
+        except Exception as exc:
+            append_log(f"floating_widget hotkey loop error: {exc!r}")
+        finally:
+            for hk_id in registered:
+                try:
+                    u32.UnregisterHotKey(None, hk_id)
+                except Exception:
+                    pass
+            self._hotkey_tid = 0
+
+    def _dispatch_hotkey(self, action: str) -> None:
+        try:
+            cfg = load_config()
+            _, fg_pid, exe_name, title = get_foreground_window_info()
+            allowed = is_hotkey_allowed(
+                hotkeys_enabled=bool(cfg.get("hotkeys_enabled", True)),
+                only_in_antigravity=bool(cfg.get("widget_only_in_antigravity", True)),
+                fg_is_antigravity=is_antigravity_window(exe_name, title),
+                fg_is_self=(fg_pid == self._my_pid and fg_pid > 0),
+            )
+            if not allowed:
+                return
+            if action == "play_pause":
+                self._on_play_pause()
+            elif action == "stop":
+                self._on_stop()
+            elif action == "prev":
+                send_mcp_command({"action": "prev"})
+            elif action == "next":
+                send_mcp_command({"action": "next"})
+            elif action == "vol_up":
+                self._step_volume(0.1)
+            elif action == "vol_down":
+                self._step_volume(-0.1)
+        except Exception as exc:
+            append_log(f"floating_widget hotkey dispatch error: {exc!r}")
 
     @staticmethod
     def _volume_label(vol: float) -> str:
@@ -909,6 +1058,7 @@ class GravyVozFloatingWidget:
         self._step_volume(delta)
 
     def _on_close(self) -> None:
+        self._stop_hotkey_listener()
         self.root.destroy()
 
     def _update_visibility(self, cfg: dict[str, Any]) -> None:
@@ -954,17 +1104,19 @@ class GravyVozFloatingWidget:
         current_text: str,
         active_word: int,
         overall_progress: float,
+        lang: str = "es",
     ) -> None:
+        lang_tag = " · EN" if lang == "en" else ""
         if current_section:
             header = (
-                f"§ {current_section} · {chunk_idx + 1}/{total_chunks}"
+                f"§ {current_section}{lang_tag} · {chunk_idx + 1}/{total_chunks}"
                 if total_chunks > 1
-                else f"§ {current_section}"
+                else f"§ {current_section}{lang_tag}"
             )
         elif total_chunks > 0:
-            header = f"Lectura · {chunk_idx + 1}/{total_chunks}"
+            header = f"Lectura{lang_tag} · {chunk_idx + 1}/{total_chunks}"
         else:
-            header = ""
+            header = "EN" if lang == "en" else ""
         self.section_label.configure(text=header)
 
         words, rel_idx, has_prefix, has_suffix = build_karaoke_window(
@@ -1003,6 +1155,7 @@ class GravyVozFloatingWidget:
         next_delay = 220
         try:
             cfg = load_config()
+            self._sync_hotkey_listener(bool(cfg.get("hotkeys_enabled", True)))
             self._update_visibility(cfg)
             if not self._visible:
                 self.root.after(200, self._poll)
@@ -1019,6 +1172,7 @@ class GravyVozFloatingWidget:
                 next_delay = 120
 
             enabled = bool(cfg.get("enabled", True))
+            brief_mode = bool(cfg.get("brief_mode", False))
             engine_name = str(cfg.get("engine") or "piper")
             volume_val = round(float(cfg.get("volume", 1.0)), 2)
             chunk_idx = int(live.get("chunk_index") or 0)
@@ -1027,6 +1181,7 @@ class GravyVozFloatingWidget:
             current_text = str(live.get("current_text") or "").strip()
             active_word = int(live.get("active_word_index", -1))
             overall_progress = float(live.get("overall_progress") or 0.0)
+            active_lang = str(live.get("lang") or "es")
 
             self._pulse_ticks += 1
             if self._pulse_ticks % 2 == 0:
@@ -1052,12 +1207,21 @@ class GravyVozFloatingWidget:
                     current_text,
                     active_word,
                     round(overall_progress, 2),
+                    active_lang,
                 )
                 if show_guide
                 else None
             )
 
-            render_key = (status, enabled, engine_name, volume_val, dot_color, guide_key)
+            render_key = (
+                status,
+                enabled,
+                brief_mode,
+                engine_name,
+                volume_val,
+                dot_color,
+                guide_key,
+            )
             if render_key != self._last_render_key:
                 self._last_render_key = render_key
                 self.dot.configure(fg=dot_color)
@@ -1109,6 +1273,25 @@ class GravyVozFloatingWidget:
                         hover_fg=_THEME["text_secondary"],
                     )
 
+                if brief_mode:
+                    self._set_button_style(
+                        self.btn_brief,
+                        text="• Breve",
+                        bg=_THEME["accent_blue_bg"],
+                        hover_bg=_THEME["accent_blue_hover"],
+                        fg=_THEME["accent_blue_soft"],
+                        hover_fg=_THEME["text_primary"],
+                    )
+                else:
+                    self._set_button_style(
+                        self.btn_brief,
+                        text="Breve",
+                        bg=_THEME["bg"],
+                        hover_bg=_THEME["ghost_hover"],
+                        fg=_THEME["text_muted"],
+                        hover_fg=_THEME["text_secondary"],
+                    )
+
                 self.btn_engine.configure(text="Edge" if engine_name == "edge" else "Piper")
                 self.btn_volume.configure(text=self._volume_label(volume_val))
                 vol_pct = int(round(volume_val * 100))
@@ -1133,6 +1316,7 @@ class GravyVozFloatingWidget:
                         current_text,
                         active_word,
                         overall_progress,
+                        active_lang,
                     )
                 elif self._caption_visible:
                     self.guide_frame.pack_forget()
@@ -1147,7 +1331,10 @@ class GravyVozFloatingWidget:
         self.root.after(next_delay, self._poll)
 
     def run(self) -> None:
-        self.root.mainloop()
+        try:
+            self.root.mainloop()
+        finally:
+            self._stop_hotkey_listener()
 
 
 def _write_widget_pid(pid: int) -> None:

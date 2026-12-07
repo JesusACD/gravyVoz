@@ -18,6 +18,7 @@ from audio_engine import AudioEngine
 from cleaner import clean_for_speech_segments
 from config import VALID_ENGINES, load_config, load_state, save_config
 from edge_tts_synth import EDGE_SPANISH_VOICES
+from lang_detect import EDGE_ENGLISH_VOICES
 from paths import (
     MODELS_DIR,
     UI_DIST_HTML,
@@ -31,6 +32,7 @@ from process_ctl import (
     launch_floating_widget,
     stop_playback,
 )
+from pronunciation import load_custom_pronunciations, save_custom_pronunciations
 from transcript import extract_last_assistant_reply, list_assistant_messages
 
 APP_URI = "ui://gravy-voz/app.html"
@@ -65,7 +67,7 @@ mcp = MCPServer(
     name="gravyvoz",
     title="GravyVoz",
     description="Reproductor local de voz Piper TTS para leer respuestas del chat de Antigravity.",
-    version="0.2.0",
+    version="0.3.0",
     log_level="WARNING",
 )
 
@@ -101,6 +103,8 @@ def _build_snapshot(
         "voices": list_voice_models(),
         "catalog_voices": SPANISH_VOICE_CATALOG,
         "edge_voices": EDGE_SPANISH_VOICES,
+        "edge_voices_en": EDGE_ENGLISH_VOICES,
+        "pronunciation_custom": load_custom_pronunciations(),
         "widget_running": is_widget_running(),
     }
     if include_messages:
@@ -220,6 +224,8 @@ def gravyvoz_control(
         launch_floating_widget()
     elif act == "hide_widget":
         close_floating_widget()
+    elif act == "test_chime":
+        engine.play_chime("done")
     elif act == "play_text":
         segments = clean_for_speech_segments(
             text,
@@ -273,6 +279,8 @@ def gravyvoz_control(
             str(chosen["content"]),
             max_chars=int(cfg["max_chars"]),
             announce_code_blocks=bool(cfg["announce_code_blocks"]),
+            brief=bool(cfg.get("brief_mode", False)),
+            brief_threshold_chars=int(cfg.get("brief_threshold_chars", 600)),
         )
         cleaned = " ".join(s["text"] for s in segments).strip()
         if not cleaned:
@@ -318,12 +326,20 @@ def gravyvoz_update_config(
     volume: float | None = None,
     voice: str | None = None,
     edge_voice: str | None = None,
+    edge_voice_en: str | None = None,
     max_chars: int | None = None,
     interrupt_on_new_prompt: bool | None = None,
     announce_code_blocks: bool | None = None,
     read_progress_updates: bool | None = None,
     floating_widget: bool | None = None,
     widget_only_in_antigravity: bool | None = None,
+    auto_detect_language: bool | None = None,
+    brief_mode: bool | None = None,
+    brief_threshold_chars: int | None = None,
+    pronunciation_enabled: bool | None = None,
+    hotkeys_enabled: bool | None = None,
+    completion_chime: bool | None = None,
+    only_active_chat: bool | None = None,
 ) -> CallToolResult:
     cfg = load_config()
     if enabled is not None:
@@ -349,6 +365,8 @@ def gravyvoz_update_config(
         cfg["voice"] = voice.strip()
     if edge_voice is not None and edge_voice.strip():
         cfg["edge_voice"] = edge_voice.strip()
+    if edge_voice_en is not None and edge_voice_en.strip():
+        cfg["edge_voice_en"] = edge_voice_en.strip()
     if max_chars is not None:
         cfg["max_chars"] = max(200, int(max_chars))
     if interrupt_on_new_prompt is not None:
@@ -361,6 +379,20 @@ def gravyvoz_update_config(
         cfg["floating_widget"] = bool(floating_widget)
     if widget_only_in_antigravity is not None:
         cfg["widget_only_in_antigravity"] = bool(widget_only_in_antigravity)
+    if auto_detect_language is not None:
+        cfg["auto_detect_language"] = bool(auto_detect_language)
+    if brief_mode is not None:
+        cfg["brief_mode"] = bool(brief_mode)
+    if brief_threshold_chars is not None:
+        cfg["brief_threshold_chars"] = max(200, int(brief_threshold_chars))
+    if pronunciation_enabled is not None:
+        cfg["pronunciation_enabled"] = bool(pronunciation_enabled)
+    if hotkeys_enabled is not None:
+        cfg["hotkeys_enabled"] = bool(hotkeys_enabled)
+    if completion_chime is not None:
+        cfg["completion_chime"] = bool(completion_chime)
+    if only_active_chat is not None:
+        cfg["only_active_chat"] = bool(only_active_chat)
 
     save_config(cfg)
     if floating_widget is True:
@@ -418,6 +450,18 @@ def gravyvoz_download_voice(voice_name: str) -> CallToolResult:
     save_config(cfg)
     snap = _build_snapshot(include_messages=False)
     return _make_result(f"Voz '{target_voice}' descargada y activada.", snap)
+
+
+@mcp.tool(
+    name="gravyvoz_update_pronunciation",
+    title="Actualizar diccionario de pronunciación",
+    description="Guarda reglas personalizadas de pronunciación (término -> cómo leerlo en voz alta).",
+    meta=APP_ONLY_META,
+)
+def gravyvoz_update_pronunciation(custom_map: dict[str, str]) -> CallToolResult:
+    save_custom_pronunciations(custom_map or {})
+    snap = _build_snapshot(include_messages=False)
+    return _make_result("Diccionario de pronunciación actualizado.", snap)
 
 
 def main() -> int:

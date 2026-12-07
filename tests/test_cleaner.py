@@ -98,6 +98,35 @@ class TestCleaner(unittest.TestCase):
         self.assertEqual(segs[0]["section"], "Motor local")
         self.assertEqual(segs[1]["section"], "Párrafo 2")
 
+    def test_brief_mode_keeps_short_text_and_condenses_long_multi_section_text(self) -> None:
+        short_raw = "### Resumen\nTodo salió bien en la compilación."
+        short_full = clean_for_speech_segments(short_raw, brief=False)
+        short_brief = clean_for_speech_segments(short_raw, brief=True, brief_threshold_chars=600)
+        self.assertEqual(short_brief, short_full)
+
+        long_raw = (
+            "### Resumen general\n"
+            "Se aplicaron cambios importantes en el backend para soportar múltiples idiomas. "
+            "Además se agregaron pruebas de integración completas. "
+            "También se ajustaron varios detalles internos de caché y logs para evitar duplicados.\n\n"
+            "### Detalles técnicos\n"
+            "Primero refactorizamos la capa de transporte de audio con colas seguras. "
+            "Luego añadimos soporte de mezcla con timbre suave sin bloquear el hilo principal. "
+            "Por último validamos todo en Windows con doble monitor.\n\n"
+            "### Próximos pasos\n"
+            "El despliegue local quedó listo para pruebas manuales. "
+            "También puedes ajustar la velocidad desde el panel. "
+            "¿Quieres que subamos los cambios a GitHub ahora?"
+        )
+        full_segs = clean_for_speech_segments(long_raw, brief=False)
+        brief_segs = clean_for_speech_segments(long_raw, brief=True, brief_threshold_chars=300)
+        full_len = sum(len(s["text"]) for s in full_segs)
+        brief_len = sum(len(s["text"]) for s in brief_segs)
+        self.assertLess(brief_len, full_len)
+        combined_brief = " ".join(s["text"] for s in brief_segs)
+        self.assertIn("¿Quieres que subamos los cambios a GitHub ahora?", combined_brief)
+        self.assertIn("Detalles técnicos", combined_brief)
+
 
 if __name__ == "__main__":
     unittest.main()

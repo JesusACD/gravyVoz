@@ -15,6 +15,7 @@ from piper_tts import PiperVoice, SynthesisConfig
 from cleaner import clean_for_speech, clean_for_speech_segments
 from config import load_config, load_state
 from edge_tts_synth import synthesize_edge_pcm
+from lang_detect import detect_language
 from paths import (
     INBOX_FILE,
     LIVE_STATE_FILE,
@@ -24,6 +25,7 @@ from paths import (
     find_voice_model,
     list_voice_models,
 )
+from pronunciation import apply_pronunciation
 from speaker import chunk_text
 from transcript import extract_last_assistant_reply, list_assistant_messages
 
@@ -78,6 +80,30 @@ def _expand_segments_to_chunks(
     return plain_chunks, [""] * len(plain_chunks)
 
 
+def _build_chime_pcm(kind: str = "done", volume: float = 1.0, sample_rate: int = 24000) -> np.ndarray:
+    """Synthesize a soft two-tone notification chime in memory (float32 mono)."""
+    gain = max(0.0, min(1.5, float(volume))) * (0.16 if kind == "done" else 0.12)
+    if gain <= 0.001:
+        return np.empty(0, dtype=np.float32)
+
+    notes = [(523.25, 0.085), (659.25, 0.14)] if kind == "done" else [(392.0, 0.095), (523.25, 0.13)]
+    parts: list[np.ndarray] = []
+    for freq, dur in notes:
+        n = int(sample_rate * dur)
+        t = np.linspace(0.0, dur, n, endpoint=False, dtype=np.float32)
+        wave_arr = np.sin(2.0 * np.pi * freq * t, dtype=np.float32)
+        # Smooth Hann-like attack & release envelope so there is zero click
+        env = np.ones(n, dtype=np.float32)
+        fade_in = min(n // 4, int(sample_rate * 0.012))
+        fade_out = min(n // 2, int(sample_rate * 0.045))
+        if fade_in > 0:
+            env[:fade_in] = np.linspace(0.0, 1.0, fade_in, dtype=np.float32)
+        if fade_out > 0:
+            env[-fade_out:] = np.linspace(1.0, 0.0, fade_out, dtype=np.float32)
+        parts.append((wave_arr * env * gain).astype(np.float32))
+    return np.concatenate(parts)
+
+
 class AudioEngine:
     """Thread-safe streaming TTS engine (Piper local + Edge TTS) with Pause/Resume/Stop/Skip."""
 
@@ -95,6 +121,7 @@ class AudioEngine:
         self._current_section: str = ""
         self._active_engine: str = "piper"
         self._active_voice: str = ""
+        self._active_lang: str = "es"
         self._active_speed: float = 1.1
         self._volume: float = float(load_config().get("volume", 1.0))
         self._meta: dict[str, Any] = {}
@@ -166,6 +193,25 @@ class AudioEngine:
             return sample_rate, np.empty(0, dtype=np.float32)
         return sample_rate, np.concatenate(arrays)
 
+    def _resolve_voice_for_lang(
+        self,
+        engine_name: str,
+        default_voice: str,
+        lang: str,
+        cfg: dict[str, Any],
+    ) -> str:
+        if lang != "en":
+            return default_voice
+        if engine_name == "edge":
+            return str(cfg.get("edge_voice_en") or "en-US-AndrewNeural")
+        en_piper = str(cfg.get("piper_voice_en") or "").strip()
+        if en_piper and find_voice_model(en_piper) is not None:
+            return en_piper
+        for installed in list_voice_models():
+            if installed.lower().startswith("en_"):
+                return installed
+        return default_voice
+
     def _synthesize_chunk(
         self,
         engine_name: str,
@@ -175,22 +221,35 @@ class AudioEngine:
         text: str,
         speed: float,
         gen: int,
-    ) -> tuple[int, np.ndarray]:
+    ) -> tuple[int, np.ndarray, str]:
+        cfg = load_config()
+        lang = detect_language(text) if cfg.get("auto_detect_language", True) else "es"
+        spoken_text = (
+            apply_pronunciation(text, lang=lang)
+            if cfg.get("pronunciation_enabled", True)
+            else text
+        )
+        target_voice = self._resolve_voice_for_lang(engine_name, voice_name, lang, cfg)
+
         if engine_name == "edge":
             try:
-                return synthesize_edge_pcm(text, voice=voice_name, speed=speed)
+                sr, pcm = synthesize_edge_pcm(spoken_text, voice=target_voice, speed=speed)
+                return sr, pcm, lang
             except Exception as exc:
-                append_log(f"Edge TTS fallback to Piper ({voice_name}): {exc!r}")
+                append_log(f"Edge TTS fallback to Piper ({target_voice}): {exc!r}")
                 with self._lock:
                     if gen == self._generation:
                         self._last_error = "Edge TTS sin conexión; usando Piper local."
                 if piper_voice is None:
                     _, piper_voice = self._load_voice(piper_fallback_name)
-                return self._synthesize_piper_chunk(piper_voice, text, speed)
+                sr, pcm = self._synthesize_piper_chunk(piper_voice, spoken_text, speed)
+                return sr, pcm, lang
 
-        if piper_voice is None:
-            _, piper_voice = self._load_voice(voice_name)
-        return self._synthesize_piper_chunk(piper_voice, text, speed)
+        active_piper = piper_voice
+        if active_piper is None or target_voice != voice_name:
+            _, active_piper = self._load_voice(target_voice)
+        sr, pcm = self._synthesize_piper_chunk(active_piper, spoken_text, speed)
+        return sr, pcm, lang
 
     def _stop_current_thread_locked(self) -> threading.Thread | None:
         self._generation += 1
@@ -382,11 +441,11 @@ class AudioEngine:
                 self._persist_live_state()
 
                 if prefetch_future is not None and prefetch_idx == idx:
-                    sample_rate, pcm = prefetch_future.result()
+                    sample_rate, pcm, chunk_lang = prefetch_future.result()
                     prefetch_future = None
                     prefetch_idx = None
                 else:
-                    sample_rate, pcm = self._synthesize_chunk(
+                    sample_rate, pcm, chunk_lang = self._synthesize_chunk(
                         engine_name,
                         piper_voice,
                         piper_fallback_name,
@@ -395,6 +454,11 @@ class AudioEngine:
                         speed,
                         gen,
                     )
+
+                with self._lock:
+                    if gen == self._generation:
+                        self._active_lang = chunk_lang
+                self._persist_live_state()
 
                 if executor is not None and next_exists and not self._stop_event.is_set():
                     prefetch_idx = idx + 1
@@ -578,6 +642,22 @@ class AudioEngine:
         self._persist_live_state()
         return self.get_state()
 
+    def play_chime(self, kind: str = "done") -> None:
+        cfg = load_config()
+        vol = float(cfg.get("volume", self._volume))
+        pcm = _build_chime_pcm(kind=kind, volume=vol, sample_rate=24000)
+        if pcm.size == 0:
+            return
+
+        def _play() -> None:
+            try:
+                with sd.OutputStream(samplerate=24000, channels=1, dtype="float32") as stream:
+                    stream.write(pcm.reshape(-1, 1))
+            except Exception as exc:
+                append_log(f"play_chime error: {exc!r}")
+
+        threading.Thread(target=_play, daemon=True, name="gravyvoz-chime").start()
+
     def set_volume(self, volume: float) -> dict[str, Any]:
         clamped = max(0.0, min(1.5, float(volume)))
         with self._lock:
@@ -609,6 +689,7 @@ class AudioEngine:
                 "current_section": self._current_section,
                 "engine": self._active_engine,
                 "voice": self._active_voice,
+                "lang": self._active_lang,
                 "speed": self._active_speed,
                 "volume": round(self._volume, 2),
                 "meta": dict(self._meta),
@@ -634,6 +715,8 @@ class AudioEngine:
             chosen_content,
             max_chars=int(cfg["max_chars"]),
             announce_code_blocks=bool(cfg["announce_code_blocks"]),
+            brief=bool(cfg.get("brief_mode", False)),
+            brief_threshold_chars=int(cfg.get("brief_threshold_chars", 600)),
         )
         cleaned = " ".join(s["text"] for s in segments).strip()
         if not cleaned:
@@ -717,6 +800,8 @@ class AudioEngine:
                 )
         elif action == "play_latest":
             self.play_latest(str(cmd.get("transcript_path") or ""))
+        elif action == "chime":
+            self.play_chime(str(cmd.get("kind") or "done"))
         elif action == "set_volume":
             raw_vol = cmd.get("volume")
             if raw_vol is not None:

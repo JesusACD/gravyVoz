@@ -17,6 +17,7 @@ interface PlaybackState {
   current_section?: string;
   engine?: TtsEngine;
   voice: string;
+  lang?: string;
   speed: number;
   volume?: number;
   meta?: {
@@ -32,6 +33,7 @@ interface GravyConfig {
   engine: TtsEngine;
   voice: string;
   edge_voice: string;
+  edge_voice_en?: string;
   speed: number;
   volume: number;
   max_chars: number;
@@ -40,6 +42,13 @@ interface GravyConfig {
   read_progress_updates: boolean;
   floating_widget: boolean;
   widget_only_in_antigravity: boolean;
+  auto_detect_language?: boolean;
+  brief_mode?: boolean;
+  brief_threshold_chars?: number;
+  pronunciation_enabled?: boolean;
+  hotkeys_enabled?: boolean;
+  completion_chime?: boolean;
+  only_active_chat?: boolean;
 }
 
 interface CatalogVoice {
@@ -60,6 +69,8 @@ interface Snapshot {
   voices: string[];
   catalog_voices?: CatalogVoice[];
   edge_voices?: CatalogVoice[];
+  edge_voices_en?: CatalogVoice[];
+  pronunciation_custom?: Record<string, string>;
   widget_running?: boolean;
   transcript_path?: string;
   messages?: ChatMessage[];
@@ -84,11 +95,24 @@ const el = {
   voiceLabel: document.getElementById("voice-label") as HTMLLabelElement,
   voiceSelect: document.getElementById("voice-select") as HTMLSelectElement,
   btnDownloadVoice: document.getElementById("btn-download-voice") as HTMLButtonElement,
+  voiceEnRow: document.getElementById("voice-en-row") as HTMLDivElement,
+  voiceEnSelect: document.getElementById("voice-en-select") as HTMLSelectElement,
+  chkBriefMode: document.getElementById("chk-brief-mode") as HTMLInputElement,
+  chkAutoLang: document.getElementById("chk-auto-lang") as HTMLInputElement,
+  chkPronunciation: document.getElementById("chk-pronunciation") as HTMLInputElement,
+  chkHotkeys: document.getElementById("chk-hotkeys") as HTMLInputElement,
+  chkChime: document.getElementById("chk-chime") as HTMLInputElement,
+  chkOnlyActiveChat: document.getElementById("chk-only-active-chat") as HTMLInputElement,
   chkInterrupt: document.getElementById("chk-interrupt") as HTMLInputElement,
   chkAnnounceCode: document.getElementById("chk-announce-code") as HTMLInputElement,
   chkProgressUpdates: document.getElementById("chk-progress-updates") as HTMLInputElement,
   chkFloatingWidget: document.getElementById("chk-floating-widget") as HTMLInputElement,
   chkOnlyAntigravity: document.getElementById("chk-only-antigravity") as HTMLInputElement,
+  pronForm: document.getElementById("pron-form") as HTMLFormElement,
+  pronTerm: document.getElementById("pron-term") as HTMLInputElement,
+  pronSpoken: document.getElementById("pron-spoken") as HTMLInputElement,
+  pronList: document.getElementById("pron-list") as HTMLDivElement,
+  btnTestChime: document.getElementById("btn-test-chime") as HTMLButtonElement,
   customSpeakForm: document.getElementById("custom-speak-form") as HTMLFormElement,
   customSpeakInput: document.getElementById("custom-speak-input") as HTMLInputElement,
   btnRefresh: document.getElementById("btn-refresh") as HTMLButtonElement,
@@ -146,8 +170,25 @@ function renderVoices(snap: Snapshot): void {
     }
     el.voiceSelect.value = currentEdgeVoice;
     el.btnDownloadVoice.hidden = true;
+
+    const showEnVoice = Boolean(snap.config.auto_detect_language ?? true);
+    el.voiceEnRow.hidden = !showEnVoice;
+    if (showEnVoice) {
+      const enVoices = snap.edge_voices_en || [];
+      const currentEn = snap.config.edge_voice_en || "en-US-AndrewNeural";
+      el.voiceEnSelect.innerHTML = "";
+      for (const item of enVoices) {
+        const opt = document.createElement("option");
+        opt.value = item.id;
+        opt.textContent = item.label;
+        el.voiceEnSelect.appendChild(opt);
+      }
+      el.voiceEnSelect.value = currentEn;
+    }
     return;
   }
+
+  el.voiceEnRow.hidden = true;
 
   const installed = new Set(snap.voices || []);
   const catalog = snap.catalog_voices || [];
@@ -193,6 +234,42 @@ function renderVoices(snap: Snapshot): void {
   el.btnDownloadVoice.hidden = !needsDownload;
   el.btnDownloadVoice.disabled = voiceBeingDownloaded;
   el.btnDownloadVoice.textContent = voiceBeingDownloaded ? "Descargando..." : "Descargar";
+}
+
+function renderPronunciations(snap: Snapshot): void {
+  const custom = snap.pronunciation_custom || {};
+  const entries = Object.entries(custom);
+  el.pronList.innerHTML = "";
+  if (entries.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "gv-muted gv-empty";
+    empty.textContent = "Sin reglas personalizadas todavía (usando diccionario base).";
+    el.pronList.appendChild(empty);
+    return;
+  }
+
+  for (const [term, spoken] of entries) {
+    const row = document.createElement("div");
+    row.className = "gv-pron-item";
+
+    const txt = document.createElement("span");
+    txt.textContent = spoken ? `${term} → ${spoken}` : `${term} → (desactivado)`;
+
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.className = "gv-btn gv-btn-ghost gv-btn-sm";
+    delBtn.textContent = "✕";
+    delBtn.title = "Eliminar regla";
+    delBtn.addEventListener("click", () => {
+      const nextMap: Record<string, string> = { ...custom };
+      delete nextMap[term];
+      void callServer("gravyvoz_update_pronunciation", { custom_map: nextMap });
+    });
+
+    row.appendChild(txt);
+    row.appendChild(delBtn);
+    el.pronList.appendChild(row);
+  }
 }
 
 function renderMessages(snap: Snapshot): void {
@@ -274,10 +351,11 @@ function renderSnapshot(snap: Snapshot): void {
 
   const total = pb.total_chunks || 0;
   const current = total > 0 ? Math.min(total, pb.chunk_index + 1) : 0;
+  const langTag = pb.status !== "idle" && pb.lang === "en" ? " · EN" : "";
   el.progressLabel.textContent =
     pb.status !== "idle" && pb.current_section
-      ? `§ ${pb.current_section} · ${current} / ${total}`
-      : `${current} / ${total}`;
+      ? `§ ${pb.current_section}${langTag} · ${current} / ${total}`
+      : `${current} / ${total}${langTag}`;
   const pct =
     pb.overall_progress !== undefined && pb.status !== "idle"
       ? Math.round(Math.max(0, Math.min(1, pb.overall_progress)) * 100)
@@ -321,6 +399,12 @@ function renderSnapshot(snap: Snapshot): void {
   el.btnStop.disabled = pb.status === "idle";
 
   el.autoEnabled.checked = Boolean(cfg.enabled);
+  el.chkBriefMode.checked = Boolean(cfg.brief_mode ?? false);
+  el.chkAutoLang.checked = Boolean(cfg.auto_detect_language ?? true);
+  el.chkPronunciation.checked = Boolean(cfg.pronunciation_enabled ?? true);
+  el.chkHotkeys.checked = Boolean(cfg.hotkeys_enabled ?? true);
+  el.chkChime.checked = Boolean(cfg.completion_chime ?? true);
+  el.chkOnlyActiveChat.checked = Boolean(cfg.only_active_chat ?? true);
   el.chkInterrupt.checked = Boolean(cfg.interrupt_on_new_prompt);
   el.chkAnnounceCode.checked = Boolean(cfg.announce_code_blocks);
   el.chkProgressUpdates.checked = Boolean(cfg.read_progress_updates);
@@ -340,6 +424,7 @@ function renderSnapshot(snap: Snapshot): void {
   el.volumeValue.textContent = `${Number(el.volumeRange.value)}%`;
 
   renderVoices(snap);
+  renderPronunciations(snap);
   renderMessages(snap);
   scheduleNextPoll();
 }
@@ -405,6 +490,54 @@ async function updateConfig(args: Record<string, unknown>): Promise<void> {
 
 el.autoEnabled.addEventListener("change", () => {
   void updateConfig({ enabled: el.autoEnabled.checked });
+});
+
+el.chkBriefMode.addEventListener("change", () => {
+  void updateConfig({ brief_mode: el.chkBriefMode.checked });
+});
+
+el.chkAutoLang.addEventListener("change", () => {
+  void updateConfig({ auto_detect_language: el.chkAutoLang.checked });
+});
+
+el.chkPronunciation.addEventListener("change", () => {
+  void updateConfig({ pronunciation_enabled: el.chkPronunciation.checked });
+});
+
+el.chkHotkeys.addEventListener("change", () => {
+  void updateConfig({ hotkeys_enabled: el.chkHotkeys.checked });
+});
+
+el.chkChime.addEventListener("change", () => {
+  void updateConfig({ completion_chime: el.chkChime.checked });
+});
+
+el.chkOnlyActiveChat.addEventListener("change", () => {
+  void updateConfig({ only_active_chat: el.chkOnlyActiveChat.checked });
+});
+
+el.voiceEnSelect.addEventListener("change", () => {
+  if (el.voiceEnSelect.value) {
+    void updateConfig({ edge_voice_en: el.voiceEnSelect.value });
+  }
+});
+
+el.pronForm.addEventListener("submit", (event) => {
+  event.preventDefault();
+  const term = el.pronTerm.value.trim();
+  if (!term) return;
+  const spoken = el.pronSpoken.value.trim();
+  const nextMap: Record<string, string> = {
+    ...(latestSnapshot?.pronunciation_custom || {}),
+    [term]: spoken,
+  };
+  el.pronTerm.value = "";
+  el.pronSpoken.value = "";
+  void callServer("gravyvoz_update_pronunciation", { custom_map: nextMap });
+});
+
+el.btnTestChime.addEventListener("click", () => {
+  void callControl({ action: "test_chime" });
 });
 
 el.chkInterrupt.addEventListener("change", () => {

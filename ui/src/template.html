@@ -83,7 +83,36 @@
         </div>
       </div>
 
+      <div id="voice-en-row" class="gv-setting-row gv-voice-row" hidden>
+        <label for="voice-en-select" class="gv-label">Voz inglés (auto-idioma)</label>
+        <select id="voice-en-select" class="gv-select"></select>
+      </div>
+
       <div class="gv-checks">
+        <label class="gv-check">
+          <input type="checkbox" id="chk-brief-mode" />
+          <span>Modo resumen breve</span>
+        </label>
+        <label class="gv-check">
+          <input type="checkbox" id="chk-auto-lang" />
+          <span>Detectar idioma (ES/EN)</span>
+        </label>
+        <label class="gv-check">
+          <input type="checkbox" id="chk-pronunciation" />
+          <span>Diccionario técnico</span>
+        </label>
+        <label class="gv-check">
+          <input type="checkbox" id="chk-hotkeys" />
+          <span>Atajos de teclado</span>
+        </label>
+        <label class="gv-check">
+          <input type="checkbox" id="chk-chime" />
+          <span>Sonido al terminar</span>
+        </label>
+        <label class="gv-check">
+          <input type="checkbox" id="chk-only-active-chat" />
+          <span>Solo chat activo</span>
+        </label>
         <label class="gv-check">
           <input type="checkbox" id="chk-interrupt" />
           <span>Interrumpir al escribir</span>
@@ -105,6 +134,47 @@
           <span>Solo dentro de Antigravity</span>
         </label>
       </div>
+
+      <details class="gv-details">
+        <summary>Diccionario de pronunciación</summary>
+        <p class="gv-muted gv-details-hint">
+          Incluye términos técnicos (API, CLI, JSON, PR, Antigravity…). Agrega tus propios reemplazos o deja la lectura vacía para desactivar uno.
+        </p>
+        <form id="pron-form" class="gv-pron-form">
+          <input
+            id="pron-term"
+            type="text"
+            class="gv-input"
+            placeholder="Término (ej. FastAPI)"
+            autocomplete="off"
+          />
+          <input
+            id="pron-spoken"
+            type="text"
+            class="gv-input"
+            placeholder="Cómo se lee (ej. Fast A P I)"
+            autocomplete="off"
+          />
+          <button type="submit" class="gv-btn gv-btn-secondary gv-btn-sm">Agregar</button>
+        </form>
+        <div id="pron-list" class="gv-pron-list"></div>
+      </details>
+
+      <details class="gv-details">
+        <summary>Atajos de teclado y timbre</summary>
+        <div class="gv-hotkeys-grid">
+          <span><kbd>Ctrl+Alt+Espacio</kbd> Pausar / Leer</span>
+          <span><kbd>Ctrl+Alt+S</kbd> Detener</span>
+          <span><kbd>Ctrl+Alt+← / →</kbd> Oración ant. / sig.</span>
+          <span><kbd>Ctrl+Alt+↑ / ↓</kbd> Volumen ±10%</span>
+        </div>
+        <div class="gv-chime-row">
+          <span class="gv-muted">Suena al terminar si auto-lectura está pausada o en chats en segundo plano.</span>
+          <button type="button" id="btn-test-chime" class="gv-btn gv-btn-secondary gv-btn-sm">
+            Probar sonido
+          </button>
+        </div>
+      </details>
     </section>
 
     <section class="gv-card gv-speak-card">

@@ -571,6 +571,214 @@ class TestAudioEngineAndTranscript(unittest.TestCase):
         engine.handle_ipc_command({"action": "set_volume", "volume": 0.75})
         self.assertEqual(engine.get_state()["volume"], 0.75)
 
+    def test_language_detection_spanish_and_english(self) -> None:
+        from lang_detect import detect_language
+
+        self.assertEqual(detect_language("Hola, ya actualicé los archivos y corrí las pruebas."), "es")
+        self.assertEqual(detect_language("El archivo config.json tiene la ruta del API."), "es")
+        self.assertEqual(
+            detect_language("The build completed successfully and all unit tests passed without errors."),
+            "en",
+        )
+        self.assertEqual(
+            detect_language("We shouldn't change this configuration before testing it locally."),
+            "en",
+        )
+        self.assertEqual(detect_language("OK"), "es")
+
+    def test_pronunciation_dictionary_defaults_and_custom_overrides(self) -> None:
+        from pronunciation import apply_pronunciation
+
+        out_es = apply_pronunciation(
+            "Revisa el PR del API de Antigravity en GitHub y el archivo README.json con pytest.",
+            lang="es",
+            custom_map={},
+        )
+        self.assertIn("pull request", out_es)
+        self.assertIn("A P I", out_es)
+        self.assertIn("Antigráviti", out_es)
+        self.assertIn("GitJab", out_es)
+        self.assertIn("ridmi", out_es)
+        self.assertIn("yeison", out_es)
+        self.assertIn("pai test", out_es)
+
+        # Case-sensitive acronym should not corrupt normal lowercase words
+        out_lower = apply_pronunciation("ui no cambia pero UI sí.", lang="es", custom_map={})
+        self.assertIn("ui no cambia", out_lower)
+        self.assertIn("interfaz sí", out_lower)
+
+        # English text is passed through unchanged
+        en_in = "Check the API PR on GitHub with pytest."
+        self.assertEqual(apply_pronunciation(en_in, lang="en", custom_map={}), en_in)
+
+        # Custom override & disable via empty string
+        out_custom = apply_pronunciation(
+            "Usa FastAPI con JSON.",
+            lang="es",
+            custom_map={"FastAPI": "Fast A P I", "JSON": ""},
+        )
+        self.assertIn("Fast A P I", out_custom)
+        self.assertIn("JSON", out_custom)
+
+    def test_audio_engine_auto_switches_voice_for_english_and_builds_chime(self) -> None:
+        from audio_engine import _build_chime_pcm
+
+        pcm_done = _build_chime_pcm("done", volume=0.8)
+        pcm_bg = _build_chime_pcm("bg_done", volume=0.8)
+        self.assertEqual(pcm_done.dtype, np.float32)
+        self.assertGreater(pcm_done.size, 1000)
+        self.assertGreater(pcm_bg.size, 1000)
+        self.assertEqual(_build_chime_pcm("done", volume=0.0).size, 0)
+
+        engine = AudioEngine()
+        calls: list[tuple[str, str]] = []
+
+        def fake_edge_pcm(text: str, voice: str = "es-MX-DaliaNeural", speed: float = 1.0):
+            calls.append((voice, text))
+            return 24000, np.zeros(int(24000 * 0.1), dtype=np.float32)
+
+        cfg_stub = {
+            "engine": "edge",
+            "voice": "es_MX-claude-high",
+            "edge_voice": "es-MX-DaliaNeural",
+            "edge_voice_en": "en-US-AndrewNeural",
+            "auto_detect_language": True,
+            "pronunciation_enabled": True,
+            "volume": 0.5,
+        }
+        with (
+            mock.patch("audio_engine.load_config", return_value=cfg_stub),
+            mock.patch("pronunciation.load_custom_pronunciations", return_value={}),
+            mock.patch("audio_engine.synthesize_edge_pcm", side_effect=fake_edge_pcm),
+            mock.patch("audio_engine.sd.OutputStream", side_effect=_FakeStream),
+        ):
+            engine.play_text(
+                "The tests passed without any errors.",
+                engine="edge",
+                voice="es-MX-DaliaNeural",
+                speed=1.0,
+            )
+            time.sleep(0.15)
+            engine.stop()
+
+        self.assertTrue(len(calls) >= 1)
+        self.assertEqual(calls[0][0], "en-US-AndrewNeural")
+
+    def test_hook_active_chat_filter_and_completion_chimes(self) -> None:
+        import hook
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            transcript_path = tmp_dir / "transcript_full.jsonl"
+            transcript_path.write_text(
+                json.dumps(
+                    {
+                        "step_index": 4,
+                        "source": "MODEL",
+                        "type": "PLANNER_RESPONSE",
+                        "content": "Terminé la tarea en segundo plano.",
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            saved_state: dict = {"focused_conversation_id": "conv-active"}
+
+            def fake_load_state():
+                return dict(saved_state)
+
+            def fake_save_state(st: dict):
+                saved_state.clear()
+                saved_state.update(st)
+
+            cfg_active = {
+                "enabled": True,
+                "engine": "piper",
+                "voice": "es_MX-claude-high",
+                "edge_voice": "es-MX-DaliaNeural",
+                "speed": 1.1,
+                "max_chars": 3500,
+                "interrupt_on_new_prompt": True,
+                "announce_code_blocks": True,
+                "read_progress_updates": True,
+                "brief_mode": False,
+                "brief_threshold_chars": 600,
+                "only_active_chat": True,
+                "completion_chime": True,
+            }
+
+            with (
+                mock.patch.object(hook, "load_config", return_value=cfg_active),
+                mock.patch.object(hook, "load_state", side_effect=fake_load_state),
+                mock.patch.object(hook, "save_state", side_effect=fake_save_state),
+                mock.patch.object(hook, "send_mcp_command", return_value=True) as send_mock,
+                mock.patch.object(hook, "MCP_PID_FILE", transcript_path),
+            ):
+                # Background chat finishes -> skipped for TTS, plays bg_done chime
+                hook._handle_stop(
+                    {
+                        "hookEventName": "Stop",
+                        "terminationReason": "NO_TOOL_CALL",
+                        "conversationId": "conv-background",
+                        "transcriptPath": str(transcript_path),
+                    }
+                )
+                send_mock.assert_called_once_with({"action": "chime", "kind": "bg_done"})
+
+            # Auto-read disabled -> plays subtle 'done' chime on Stop
+            cfg_muted = dict(cfg_active, enabled=False)
+            with (
+                mock.patch.object(hook, "load_config", return_value=cfg_muted),
+                mock.patch.object(hook, "load_state", side_effect=fake_load_state),
+                mock.patch.object(hook, "save_state", side_effect=fake_save_state),
+                mock.patch.object(hook, "send_mcp_command", return_value=True) as send_mock2,
+            ):
+                hook._handle_stop(
+                    {
+                        "hookEventName": "Stop",
+                        "terminationReason": "NO_TOOL_CALL",
+                        "conversationId": "conv-active",
+                        "transcriptPath": str(transcript_path),
+                    }
+                )
+                send_mock2.assert_called_once_with({"action": "chime", "kind": "done"})
+
+    def test_floating_widget_hotkey_guard(self) -> None:
+        from floating_widget import is_hotkey_allowed
+
+        self.assertFalse(
+            is_hotkey_allowed(
+                hotkeys_enabled=False,
+                only_in_antigravity=False,
+                fg_is_antigravity=True,
+                fg_is_self=False,
+            )
+        )
+        self.assertTrue(
+            is_hotkey_allowed(
+                hotkeys_enabled=True,
+                only_in_antigravity=True,
+                fg_is_antigravity=True,
+                fg_is_self=False,
+            )
+        )
+        self.assertFalse(
+            is_hotkey_allowed(
+                hotkeys_enabled=True,
+                only_in_antigravity=True,
+                fg_is_antigravity=False,
+                fg_is_self=False,
+            )
+        )
+        self.assertTrue(
+            is_hotkey_allowed(
+                hotkeys_enabled=True,
+                only_in_antigravity=False,
+                fg_is_antigravity=False,
+                fg_is_self=False,
+            )
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -29,14 +29,16 @@ $cli = Join-Path $pluginRoot "scripts\cli.py"
   `& $py $cli replay`
 - **Ver estado y configuración**:
   `& $py $cli status`
-- **Cambiar motor (`piper` o `edge`), voz o velocidad**:
-  `& $py $cli config --engine edge --edge-voice es-MX-DaliaNeural`
+- **Cambiar motor (`piper` o `edge`), voz, velocidad, volumen o modos**:
+  `& $py $cli config --engine edge --edge-voice es-MX-DaliaNeural --edge-voice-en en-US-AndrewNeural`
   `& $py $cli config --engine piper --voice es_MX-claude-high`
-  `& $py $cli config --speed 1.25`
+  `& $py $cli config --speed 1.25 --volume 100`
+  `& $py $cli config --brief true --auto-lang true --pronunciation true --hotkeys true --chime true --only-active-chat true`
   `& $py $cli config --max-chars 3500 --interrupt true --announce-code true`
-- **Listar voces (Piper locales o Edge TTS)**:
+- **Listar voces (Piper locales o Edge TTS español/inglés)**:
   `& $py $cli voices`
   `& $py $cli voices --engine edge`
+  `& $py $cli voices --engine edge-en`
   `& $py $cli voices --download es_ES-davefx-medium`
 - **Leer un texto puntual en voz alta**:
   `& $py $cli speak "Texto de prueba"`

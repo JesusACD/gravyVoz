@@ -13,6 +13,7 @@ if str(SCRIPT_DIR) not in sys.path:
 from cleaner import clean_for_speech
 from config import load_config, load_state, save_config
 from edge_tts_synth import EDGE_SPANISH_VOICES
+from lang_detect import EDGE_ENGLISH_VOICES
 from paths import MODELS_DIR, SPEECH_FILE, find_voice_model, get_python_exe, list_voice_models
 from process_ctl import (
     close_floating_widget,
@@ -89,6 +90,14 @@ def _cmd_status(_: argparse.Namespace) -> int:
         "engine": cfg["engine"],
         "voice": cfg["voice"],
         "edge_voice": cfg["edge_voice"],
+        "edge_voice_en": cfg["edge_voice_en"],
+        "auto_detect_language": cfg["auto_detect_language"],
+        "brief_mode": cfg["brief_mode"],
+        "brief_threshold_chars": cfg["brief_threshold_chars"],
+        "pronunciation_enabled": cfg["pronunciation_enabled"],
+        "hotkeys_enabled": cfg["hotkeys_enabled"],
+        "completion_chime": cfg["completion_chime"],
+        "only_active_chat": cfg["only_active_chat"],
         "voice_installed": find_voice_model(cfg["voice"]) is not None,
         "speed": cfg["speed"],
         "volume": cfg["volume"],
@@ -188,6 +197,27 @@ def _cmd_config(args: argparse.Namespace) -> int:
     if args.edge_voice is not None:
         cfg["edge_voice"] = args.edge_voice
         changed = True
+    if args.edge_voice_en is not None:
+        cfg["edge_voice_en"] = args.edge_voice_en
+        changed = True
+    if args.auto_lang is not None:
+        cfg["auto_detect_language"] = args.auto_lang
+        changed = True
+    if args.brief is not None:
+        cfg["brief_mode"] = args.brief
+        changed = True
+    if args.pronunciation is not None:
+        cfg["pronunciation_enabled"] = args.pronunciation
+        changed = True
+    if args.hotkeys is not None:
+        cfg["hotkeys_enabled"] = args.hotkeys
+        changed = True
+    if args.chime is not None:
+        cfg["completion_chime"] = args.chime
+        changed = True
+    if args.only_active_chat is not None:
+        cfg["only_active_chat"] = args.only_active_chat
+        changed = True
     if args.speed is not None:
         cfg["speed"] = max(0.5, min(2.5, float(args.speed)))
         changed = True
@@ -266,6 +296,10 @@ def _cmd_voices(args: argparse.Namespace) -> int:
         for item in EDGE_SPANISH_VOICES:
             print(f"{item['id']} — {item['label']}")
         return 0
+    if args.engine == "edge-en":
+        for item in EDGE_ENGLISH_VOICES:
+            print(f"{item['id']} — {item['label']}")
+        return 0
 
     voices = list_voice_models()
     if not voices:
@@ -296,7 +330,14 @@ def main(argv: list[str] | None = None) -> int:
     cfg_p = sub.add_parser("config", help="Actualiza preferencias de GravyVoz")
     cfg_p.add_argument("--engine", choices=["piper", "edge"], default=None, help="Motor TTS (piper o edge)")
     cfg_p.add_argument("--voice", default=None, help="Nombre del modelo de voz Piper (.onnx)")
-    cfg_p.add_argument("--edge-voice", default=None, help="Nombre de la voz neural de Edge TTS")
+    cfg_p.add_argument("--edge-voice", default=None, help="Nombre de la voz neural de Edge TTS (español)")
+    cfg_p.add_argument("--edge-voice-en", default=None, help="Nombre de la voz neural de Edge TTS (inglés)")
+    cfg_p.add_argument("--auto-lang", type=_parse_bool, default=None, help="Detectar idioma ES/EN automáticamente (true/false)")
+    cfg_p.add_argument("--brief", type=_parse_bool, default=None, help="Activar modo resumen breve para respuestas largas (true/false)")
+    cfg_p.add_argument("--pronunciation", type=_parse_bool, default=None, help="Activar diccionario técnico de pronunciación (true/false)")
+    cfg_p.add_argument("--hotkeys", type=_parse_bool, default=None, help="Activar atajos globales de teclado (true/false)")
+    cfg_p.add_argument("--chime", type=_parse_bool, default=None, help="Reproducir timbre suave al terminar tareas (true/false)")
+    cfg_p.add_argument("--only-active-chat", type=_parse_bool, default=None, help="Leer automáticamente solo el chat activo (true/false)")
     cfg_p.add_argument("--speed", type=float, default=None, help="Velocidad de lectura (0.5 a 2.5)")
     cfg_p.add_argument("--volume", type=float, default=None, help="Volumen (0.0 a 1.5, o porcentaje 0 a 150)")
     cfg_p.add_argument("--max-chars", type=int, default=None, help="Máximo de caracteres por respuesta")
@@ -312,7 +353,7 @@ def main(argv: list[str] | None = None) -> int:
     widget_p.set_defaults(func=_cmd_widget)
 
     voices_p = sub.add_parser("voices", help="Lista o descarga voces de Piper o lista voces Edge TTS")
-    voices_p.add_argument("--engine", choices=["piper", "edge"], default="piper", help="Motor a listar (piper o edge)")
+    voices_p.add_argument("--engine", choices=["piper", "edge", "edge-en"], default="piper", help="Motor a listar (piper, edge o edge-en)")
     voices_p.add_argument("--download", default=None, help="Nombre de voz Piper a descargar (ej. es_ES-davefx-medium)")
     voices_p.set_defaults(func=_cmd_voices)
 

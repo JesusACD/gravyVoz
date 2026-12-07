@@ -271,11 +271,85 @@ def _clean_section_label(raw: str, max_len: int = 38) -> str:
     return label[: max_len - 1].rstrip() + "…"
 
 
+_SENTENCE_END_RE = re.compile(r"(?<=[.!?…])\s+")
+
+
+def _split_sentences(text: str) -> list[str]:
+    return [s.strip() for s in _SENTENCE_END_RE.split(text.strip()) if s.strip()]
+
+
+def summarize_segments_brief(
+    segments: list[dict[str, str]],
+    *,
+    threshold_chars: int = 600,
+) -> list[dict[str, str]]:
+    """Condense long multi-section replies into intro + section highlights + closing line."""
+    if not segments:
+        return []
+    total_chars = sum(len(s.get("text", "")) for s in segments)
+    if total_chars <= max(200, int(threshold_chars)):
+        return segments
+
+    brief_out: list[dict[str, str]] = []
+    seen_texts: set[str] = set()
+
+    # 1. Opening highlight (up to 2 short sentences / 220 chars)
+    first = segments[0]
+    first_sents = _split_sentences(first["text"])
+    opening = first_sents[0] if first_sents else first["text"][:220]
+    if len(first_sents) > 1 and len(opening) + len(first_sents[1]) <= 220:
+        opening = f"{opening} {first_sents[1]}"
+    brief_out.append({"section": first.get("section", ""), "text": opening})
+    seen_texts.add(opening)
+
+    # 2. Middle section highlights (up to 5 sections)
+    middle_limit = 5
+    added_middle = 0
+    for seg in segments[1:-1] if len(segments) > 2 else []:
+        if added_middle >= middle_limit:
+            break
+        sec = seg.get("section", "").strip()
+        sents = _split_sentences(seg["text"])
+        if not sents:
+            continue
+        snippet = sents[0]
+        if len(sents) > 1 and sec and snippet.rstrip(".!?:").lower() == sec.lower():
+            snippet = f"{snippet} {sents[1]}"
+        if len(snippet) > 150:
+            snippet = _truncate_at_sentence(snippet, 150).replace(" El resto continúa en el chat.", "")
+        if snippet and snippet not in seen_texts:
+            brief_out.append({"section": sec, "text": snippet})
+            seen_texts.add(snippet)
+            added_middle += 1
+
+    # 3. Closing sentence / question from the final segment
+    if len(segments) >= 2:
+        last = segments[-1]
+        last_sents = _split_sentences(last["text"])
+        if last_sents:
+            closing = last_sents[-1]
+            if len(last_sents) >= 2 and len(closing) < 65:
+                closing = f"{last_sents[-2]} {closing}"
+            if len(closing) > 220:
+                closing = _truncate_at_sentence(closing, 220).replace(" El resto continúa en el chat.", "")
+            if closing and closing not in seen_texts:
+                brief_out.append({"section": last.get("section", ""), "text": closing})
+                seen_texts.add(closing)
+    elif len(first_sents) >= 3:
+        closing = first_sents[-1]
+        if closing not in seen_texts:
+            brief_out.append({"section": first.get("section", ""), "text": closing})
+
+    return brief_out
+
+
 def clean_for_speech_segments(
     text: str,
     *,
     max_chars: int = 3500,
     announce_code_blocks: bool = True,
+    brief: bool = False,
+    brief_threshold_chars: int = 600,
 ) -> list[dict[str, str]]:
     """Split Markdown into cleaned speech segments tagged with their section/block label."""
     if not text or not text.strip():
@@ -366,4 +440,6 @@ def clean_for_speech_segments(
         segments.append({"section": label, "text": cleaned})
         remaining -= len(cleaned) + 1
 
+    if brief:
+        return summarize_segments_brief(segments, threshold_chars=brief_threshold_chars)
     return segments

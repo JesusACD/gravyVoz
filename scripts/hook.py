@@ -24,25 +24,33 @@ def _resolve_engine_voice(cfg: dict) -> tuple[str, str]:
 
 def _handle_pre_invocation(payload: dict) -> None:
     cfg = load_config()
+    state = load_state()
+    conversation_id = str(payload.get("conversationId") or "")
+    last_user_input = str(payload.get("lastUserInput") or "")
+    prev_user_input = str(state.get("last_user_input") or "")
+
+    # Track the conversation the user most recently submitted a prompt in
+    if conversation_id and last_user_input and (
+        last_user_input != prev_user_input or state.get("focused_conversation_id") != conversation_id
+    ):
+        state["focused_conversation_id"] = conversation_id
+        save_state(state)
+
     if not cfg.get("interrupt_on_new_prompt", True):
         return
     if not PID_FILE.is_file() and not MCP_PID_FILE.is_file():
         return
 
-    state = load_state()
-    conversation_id = str(payload.get("conversationId") or "")
     prev_conversation_id = str(state.get("last_conversation_id") or "")
     if prev_conversation_id and conversation_id and conversation_id != prev_conversation_id:
         return
 
-    last_user_input = str(payload.get("lastUserInput") or "")
     initial_num_steps = payload.get("initialNumSteps", -1)
     try:
         initial_steps_int = int(initial_num_steps)
     except (TypeError, ValueError):
         initial_steps_int = -1
 
-    prev_user_input = str(state.get("last_user_input") or "")
     try:
         prev_spoken_step = int(state.get("last_spoken_step", -1))
     except (TypeError, ValueError):
@@ -55,9 +63,25 @@ def _handle_pre_invocation(payload: dict) -> None:
         stop_playback()
 
 
-def _speak_from_payload(payload: dict, *, action: str) -> None:
+def _speak_from_payload(payload: dict, *, action: str, is_stop: bool = False) -> None:
     cfg = load_config()
+    conversation_id = str(payload.get("conversationId") or "")
+    state = load_state()
+
     if not cfg.get("enabled", True):
+        if is_stop and cfg.get("completion_chime", True):
+            send_mcp_command({"action": "chime", "kind": "done"})
+        return
+
+    focused_id = str(state.get("focused_conversation_id") or "")
+    if (
+        cfg.get("only_active_chat", False)
+        and focused_id
+        and conversation_id
+        and conversation_id != focused_id
+    ):
+        if is_stop and cfg.get("completion_chime", True):
+            send_mcp_command({"action": "chime", "kind": "bg_done"})
         return
 
     transcript_path = str(payload.get("transcriptPath") or "")
@@ -66,8 +90,6 @@ def _speak_from_payload(payload: dict, *, action: str) -> None:
         return
 
     step_index, raw_content = extracted
-    conversation_id = str(payload.get("conversationId") or "")
-    state = load_state()
 
     try:
         prev_spoken_step = int(state.get("last_spoken_step", -1))
@@ -86,6 +108,8 @@ def _speak_from_payload(payload: dict, *, action: str) -> None:
         raw_content,
         max_chars=int(cfg.get("max_chars", 3500)),
         announce_code_blocks=bool(cfg.get("announce_code_blocks", True)),
+        brief=bool(cfg.get("brief_mode", False)),
+        brief_threshold_chars=int(cfg.get("brief_threshold_chars", 600)),
     )
     cleaned = " ".join(s["text"] for s in segments).strip()
     if not cleaned:
@@ -134,7 +158,7 @@ def _handle_stop(payload: dict) -> None:
     termination_reason = str(payload.get("terminationReason") or "")
     if termination_reason and termination_reason != "NO_TOOL_CALL":
         return
-    _speak_from_payload(payload, action="speak")
+    _speak_from_payload(payload, action="speak", is_stop=True)
 
 
 def main() -> int:
