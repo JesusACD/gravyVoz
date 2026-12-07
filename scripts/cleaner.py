@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import urllib.parse
 from pathlib import PurePosixPath, PureWindowsPath
 
 _LANG_SPOKEN_NAMES = {
@@ -58,6 +59,38 @@ _EMOJI_RE = re.compile(
     "]+",
     flags=re.UNICODE,
 )
+_UI_SYMBOL_CHARS = (
+    "\u25A0-\u25FF"  # Geometric shapes (◂ ▸ ▾ ● ○ ■ ▶)
+    "\u23EE-\u23FA"  # Media control symbols (⏸ ⏹ ⏭ ⏮)
+    "\u22EE"         # Vertical ellipsis (⋮)
+    "\u2713-\u2718"  # Checkmarks & crosses (✓ ✔ ✕ ✖ ✘)
+    "\u2022\u00B7\u00A7"  # Bullet, middle dot, section sign
+)
+_UI_ICON_GROUP_RE = re.compile(
+    rf"[{_UI_SYMBOL_CHARS}]+(?:\s*(?:/|→|➔|➜|↔)\s*[{_UI_SYMBOL_CHARS}]+)*"
+)
+
+
+def _format_url(match: re.Match[str]) -> str:
+    raw = match.group(0)
+    trimmed = raw.rstrip(".,:;!?")
+    suffix = raw[len(trimmed):]
+    if trimmed.lower().startswith("file://"):
+        name = PurePosixPath(trimmed[7:]).name
+        return (name + suffix) if name else suffix
+    try:
+        parsed = urllib.parse.urlsplit(trimmed)
+    except ValueError:
+        return suffix
+    host = (parsed.hostname or "").lower()
+    if host.startswith("www."):
+        host = host[4:]
+    path_parts = [p for p in (parsed.path or "").split("/") if p]
+    if host == "github.com" and len(path_parts) >= 2:
+        return f"{path_parts[0]}/{path_parts[1]}{suffix}"
+    if host:
+        return f"{host}{suffix}"
+    return suffix
 
 
 def _format_code_announcement(lang: str, announce: bool) -> str:
@@ -208,7 +241,7 @@ def clean_for_speech(
     # 4. Images, links, and bare URLs
     cleaned = _IMAGE_RE.sub(" ", cleaned)
     cleaned = _LINK_RE.sub(r"\1", cleaned)
-    cleaned = _URL_RE.sub(" ", cleaned)
+    cleaned = _URL_RE.sub(_format_url, cleaned)
 
     # 5. Simplify absolute file paths to basename
     cleaned = _WIN_PATH_RE.sub(_basename_win, cleaned)
@@ -244,8 +277,13 @@ def clean_for_speech(
 
     cleaned = " ".join(processed_lines)
 
-    # 9. Strip emojis and normalize whitespace / punctuation
+    # 9. Strip emojis/UI icons, convert arrows, and normalize whitespace / punctuation
     cleaned = _EMOJI_RE.sub(" ", cleaned)
+    cleaned = _UI_ICON_GROUP_RE.sub(" ", cleaned)
+    cleaned = re.sub(r"\s*↔\s*(?=[iIíÍ]|[hH][iIíÍ])", " e ", cleaned)
+    cleaned = re.sub(r"\s*↔\s*", " y ", cleaned)
+    cleaned = re.sub(r"\s*(?:→|➔|➜)\s*", ": ", cleaned)
+    cleaned = re.sub(r"\(\s*\)", "", cleaned)
     cleaned = re.sub(r"\s+([.,!?;:])", r"\1", cleaned)
     cleaned = re.sub(r"\.{2,}", ".", cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()

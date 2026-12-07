@@ -127,6 +127,22 @@ class TestCleaner(unittest.TestCase):
         self.assertIn("¿Quieres que subamos los cambios a GitHub ahora?", combined_brief)
         self.assertIn("Detalles técnicos", combined_brief)
 
+    def test_formats_github_urls_and_strips_ui_icons_cleanly(self) -> None:
+        raw = (
+            "¡Listo! Ya quedó subido a GitHub en https://github.com/JesusACD/gravyVoz:\n"
+            "- **Commit**: `849ab03` en `main` (`2 files changed`, `+66 -8`)\n"
+            "- **Incluye**: botón `◂` / `▸` en [floating_widget.py](file:///d:/Dev/gravyVoz/scripts/floating_widget.py) "
+            "y persistencia de `widget_collapsed` en `config.py` (Español ↔ Inglés)."
+        )
+        out = clean_for_speech(raw)
+        self.assertIn("JesusACD/gravyVoz:", out)
+        self.assertNotIn("https://", out)
+        self.assertNotIn("◂", out)
+        self.assertNotIn("▸", out)
+        self.assertNotIn("botón /", out)
+        self.assertIn("Español e Inglés", out)
+        self.assertIn("floating_widget.py", out)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -597,7 +597,7 @@ class TestAudioEngineAndTranscript(unittest.TestCase):
         self.assertIn("pull request", out_es)
         self.assertIn("A P I", out_es)
         self.assertIn("Antigráviti", out_es)
-        self.assertIn("GitJab", out_es)
+        self.assertIn("Git Jab", out_es)
         self.assertIn("ridmi", out_es)
         self.assertIn("yeison", out_es)
         self.assertIn("pai test", out_es)
@@ -619,6 +619,31 @@ class TestAudioEngineAndTranscript(unittest.TestCase):
         )
         self.assertIn("Fast A P I", out_custom)
         self.assertIn("JSON", out_custom)
+
+    def test_pronunciation_normalizes_filenames_hashes_diffs_and_identifiers(self) -> None:
+        from cleaner import clean_for_speech
+        from pronunciation import apply_pronunciation
+
+        raw = (
+            "Listo! Ya quedó subido a GitHub en https://github.com/JesusACD/gravyVoz:\n"
+            "Commit: 849ab03 en main (2 files changed, +66 -8)\n"
+            "Incluye: botón ◂ / ▸ en floating_widget.py y persistencia de widget_collapsed "
+            "en config.py con load_config() y AudioEngine."
+        )
+        cleaned = clean_for_speech(raw)
+        spoken = apply_pronunciation(cleaned, lang="es", custom_map={})
+        self.assertIn("Git Jab", spoken)
+        self.assertIn("barra", spoken)
+        self.assertIn("8 4 9 a b 0 3", spoken)
+        self.assertIn("2 archivos modificados", spoken)
+        self.assertIn("66 líneas agregadas y 8 eliminadas", spoken)
+        self.assertIn("floating widget punto pai", spoken)
+        self.assertIn("widget collapsed", spoken)
+        self.assertIn("config punto pai", spoken)
+        self.assertIn("load config", spoken)
+        self.assertIn("Audio Engine", spoken)
+        self.assertNotIn("◂", spoken)
+        self.assertNotIn("()", spoken)
 
     def test_audio_engine_auto_switches_voice_for_english_and_builds_chime(self) -> None:
         from audio_engine import _build_chime_pcm
