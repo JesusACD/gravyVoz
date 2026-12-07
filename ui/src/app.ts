@@ -63,6 +63,15 @@ interface ChatMessage {
   char_count: number;
 }
 
+interface ConversationSummary {
+  conversation_id: string;
+  title: string;
+  project?: string;
+  age?: string;
+  transcript_path: string;
+  updated_at: number;
+}
+
 interface Snapshot {
   playback: PlaybackState;
   config: GravyConfig;
@@ -74,6 +83,7 @@ interface Snapshot {
   widget_running?: boolean;
   transcript_path?: string;
   messages?: ChatMessage[];
+  conversations?: ConversationSummary[];
 }
 
 const el = {
@@ -116,6 +126,7 @@ const el = {
   customSpeakForm: document.getElementById("custom-speak-form") as HTMLFormElement,
   customSpeakInput: document.getElementById("custom-speak-input") as HTMLInputElement,
   btnRefresh: document.getElementById("btn-refresh") as HTMLButtonElement,
+  conversationSelect: document.getElementById("conversation-select") as HTMLSelectElement,
   messagesList: document.getElementById("messages-list") as HTMLDivElement,
   toastBar: document.getElementById("toast-bar") as HTMLElement,
 };
@@ -272,6 +283,29 @@ function renderPronunciations(snap: Snapshot): void {
   }
 }
 
+function renderConversations(snap: Snapshot): void {
+  const convs = snap.conversations;
+  if (!convs) return;
+  el.conversationSelect.innerHTML = "";
+  if (convs.length === 0) {
+    const opt = document.createElement("option");
+    opt.value = "";
+    opt.textContent = "Sin conversaciones recientes";
+    el.conversationSelect.appendChild(opt);
+    return;
+  }
+  for (const conv of convs) {
+    const opt = document.createElement("option");
+    opt.value = conv.transcript_path;
+    const meta = [conv.age, conv.project].filter(Boolean).join(" · ");
+    opt.textContent = meta ? `[${meta}] ${conv.title}` : conv.title;
+    el.conversationSelect.appendChild(opt);
+  }
+  if (lastTranscriptPath) {
+    el.conversationSelect.value = lastTranscriptPath;
+  }
+}
+
 function renderMessages(snap: Snapshot): void {
   if (!snap.messages) return;
   const messages = snap.messages;
@@ -326,8 +360,12 @@ function renderMessages(snap: Snapshot): void {
 
 function renderSnapshot(snap: Snapshot): void {
   const prevMessages = latestSnapshot?.messages;
+  const prevConvs = latestSnapshot?.conversations;
   if (!snap.messages && prevMessages) {
     snap.messages = prevMessages;
+  }
+  if (!snap.conversations && prevConvs) {
+    snap.conversations = prevConvs;
   }
   latestSnapshot = snap;
   if (snap.transcript_path) {
@@ -425,6 +463,7 @@ function renderSnapshot(snap: Snapshot): void {
 
   renderVoices(snap);
   renderPronunciations(snap);
+  renderConversations(snap);
   renderMessages(snap);
   scheduleNextPoll();
 }
@@ -656,6 +695,13 @@ el.btnNext.addEventListener("click", () => {
 
 el.btnRefresh.addEventListener("click", () => {
   void refreshState(true);
+});
+
+el.conversationSelect.addEventListener("change", () => {
+  const tp = el.conversationSelect.value;
+  if (!tp) return;
+  lastTranscriptPath = tp;
+  void callControl({ action: "select_conversation", transcript_path: tp });
 });
 
 el.customSpeakForm.addEventListener("submit", (event) => {

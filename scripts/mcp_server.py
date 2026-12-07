@@ -16,7 +16,7 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from audio_engine import AudioEngine
 from cleaner import clean_for_speech_segments
-from config import VALID_ENGINES, load_config, load_state, save_config
+from config import VALID_ENGINES, load_config, load_state, save_config, save_state
 from edge_tts_synth import EDGE_SPANISH_VOICES
 from lang_detect import EDGE_ENGLISH_VOICES
 from paths import (
@@ -33,7 +33,12 @@ from process_ctl import (
     stop_playback,
 )
 from pronunciation import load_custom_pronunciations, save_custom_pronunciations
-from transcript import extract_last_assistant_reply, list_assistant_messages
+from transcript import (
+    extract_last_assistant_reply,
+    list_assistant_messages,
+    list_recent_conversations,
+    resolve_active_transcript_path,
+)
 
 APP_URI = "ui://gravy-voz/app.html"
 APP_MIME_TYPE = "text/html;profile=mcp-app"
@@ -85,10 +90,7 @@ def _strip_message_content(messages: list[dict[str, Any]]) -> list[dict[str, Any
 
 
 def _resolve_preferred_transcript(transcript_path: str = "") -> str:
-    if transcript_path:
-        return transcript_path
-    state = load_state()
-    return str(state.get("last_transcript_path") or "")
+    return resolve_active_transcript_path(transcript_path, load_state())
 
 
 def _build_snapshot(
@@ -114,6 +116,7 @@ def _build_snapshot(
         )
         snapshot["transcript_path"] = resolved_path
         snapshot["messages"] = _strip_message_content(messages)
+        snapshot["conversations"] = list_recent_conversations(limit=15)
     return snapshot
 
 
@@ -226,6 +229,21 @@ def gravyvoz_control(
         close_floating_widget()
     elif act == "test_chime":
         engine.play_chime("done")
+    elif act == "select_conversation":
+        target_tp = str(transcript_path or "").strip()
+        if target_tp:
+            st = load_state()
+            st["focused_transcript_path"] = target_tp
+            # Extract conversation_id from .../brain/<conv_id>/.system_generated/logs/...
+            parts = Path(target_tp).parts
+            for idx, part in enumerate(parts):
+                if part == "brain" and idx + 1 < len(parts):
+                    st["focused_conversation_id"] = parts[idx + 1]
+                    break
+            save_state(st)
+            preferred = target_tp
+            snap = _build_snapshot(include_messages=True, transcript_path=preferred)
+            return _make_result("Pestaña seleccionada para lectura.", snap)
     elif act == "play_text":
         segments = clean_for_speech_segments(
             text,
@@ -465,7 +483,7 @@ def gravyvoz_update_pronunciation(custom_map: dict[str, str]) -> CallToolResult:
 
 
 def main() -> int:
-    engine.start_ipc_watcher()
+    owns_ipc = engine.start_ipc_watcher()
     if load_config().get("floating_widget", True):
         launch_floating_widget()
     try:
@@ -474,8 +492,9 @@ def main() -> int:
         append_log(f"mcp_server fatal error: {exc!r}")
         return 1
     finally:
-        engine.stop_ipc_watcher()
-        close_floating_widget()
+        if owns_ipc:
+            engine.stop_ipc_watcher()
+            close_floating_widget()
     return 0
 
 

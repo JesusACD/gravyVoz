@@ -13,7 +13,7 @@ import sounddevice as sd
 from piper_tts import PiperVoice, SynthesisConfig
 
 from cleaner import clean_for_speech, clean_for_speech_segments
-from config import load_config, load_state
+from config import load_config, load_state, save_state
 from edge_tts_synth import synthesize_edge_pcm
 from lang_detect import detect_language
 from paths import (
@@ -26,8 +26,13 @@ from paths import (
     list_voice_models,
 )
 from pronunciation import apply_pronunciation
+from process_ctl import is_pid_running
 from speaker import chunk_text
-from transcript import extract_last_assistant_reply, list_assistant_messages
+from transcript import (
+    extract_last_assistant_reply,
+    list_assistant_messages,
+    resolve_active_transcript_path,
+)
 
 _MAX_QUEUED_CHUNKS = 20
 
@@ -696,10 +701,12 @@ class AudioEngine:
                 "last_error": self._last_error,
             }
 
-    def play_latest(self, transcript_path: str = "") -> dict[str, Any]:
+    def play_latest(self, transcript_path: str = "", window_title: str = "") -> dict[str, Any]:
         cfg = load_config()
         state = load_state()
-        preferred = transcript_path or str(state.get("last_transcript_path") or "")
+        preferred = resolve_active_transcript_path(
+            transcript_path, state, window_title=window_title
+        )
         resolved_path, messages = list_assistant_messages(preferred, limit=1)
         chosen_content = ""
         chosen_step = -1
@@ -799,7 +806,20 @@ class AudioEngine:
                     segments=cmd.get("segments") if isinstance(cmd.get("segments"), list) else None,
                 )
         elif action == "play_latest":
-            self.play_latest(str(cmd.get("transcript_path") or ""))
+            self.play_latest(
+                str(cmd.get("transcript_path") or ""),
+                window_title=str(cmd.get("window_title") or ""),
+            )
+        elif action == "select_conversation":
+            tp = str(cmd.get("transcript_path") or "").strip()
+            cid = str(cmd.get("conversation_id") or "").strip()
+            if tp or cid:
+                st = load_state()
+                if cid:
+                    st["focused_conversation_id"] = cid
+                if tp:
+                    st["focused_transcript_path"] = tp
+                save_state(st)
         elif action == "chime":
             self.play_chime(str(cmd.get("kind") or "done"))
         elif action == "set_volume":
@@ -824,11 +844,19 @@ class AudioEngine:
         elif action == "replay":
             self.replay_last()
 
-    def start_ipc_watcher(self) -> None:
+    def start_ipc_watcher(self) -> bool:
         if self._ipc_thread is not None and self._ipc_thread.is_alive():
-            return
-        self._ipc_stop.clear()
+            return True
         my_pid = os.getpid()
+        if MCP_PID_FILE.is_file():
+            try:
+                existing_pid = int(MCP_PID_FILE.read_text(encoding="utf-8").strip())
+            except (OSError, ValueError):
+                existing_pid = 0
+            if existing_pid > 0 and existing_pid != my_pid and is_pid_running(existing_pid):
+                return False
+
+        self._ipc_stop.clear()
         try:
             MCP_PID_FILE.parent.mkdir(parents=True, exist_ok=True)
             MCP_PID_FILE.write_text(str(my_pid), encoding="utf-8")
@@ -861,6 +889,7 @@ class AudioEngine:
             target=_watch, daemon=True, name="gravyvoz-ipc-watcher"
         )
         self._ipc_thread.start()
+        return True
 
     def stop_ipc_watcher(self) -> None:
         self._ipc_stop.set()

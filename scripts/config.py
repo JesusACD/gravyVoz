@@ -39,7 +39,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
 DEFAULT_STATE: dict[str, Any] = {
     "last_conversation_id": "",
     "focused_conversation_id": "",
+    "focused_transcript_path": "",
     "last_spoken_step": -1,
+    "spoken_steps": {},
     "last_user_input": "",
     "last_transcript_path": "",
 }

@@ -26,14 +26,19 @@ def _handle_pre_invocation(payload: dict) -> None:
     cfg = load_config()
     state = load_state()
     conversation_id = str(payload.get("conversationId") or "")
+    transcript_path = str(payload.get("transcriptPath") or "")
     last_user_input = str(payload.get("lastUserInput") or "")
     prev_user_input = str(state.get("last_user_input") or "")
 
-    # Track the conversation the user most recently submitted a prompt in
-    if conversation_id and last_user_input and (
-        last_user_input != prev_user_input or state.get("focused_conversation_id") != conversation_id
-    ):
+    # Track the conversation and transcript the user most recently interacted with
+    state_changed = False
+    if conversation_id and state.get("focused_conversation_id") != conversation_id:
         state["focused_conversation_id"] = conversation_id
+        state_changed = True
+    if transcript_path and state.get("focused_transcript_path") != transcript_path:
+        state["focused_transcript_path"] = transcript_path
+        state_changed = True
+    if state_changed:
         save_state(state)
 
     if not cfg.get("interrupt_on_new_prompt", True):
@@ -91,17 +96,24 @@ def _speak_from_payload(payload: dict, *, action: str, is_stop: bool = False) ->
 
     step_index, raw_content = extracted
 
+    spoken_steps = state.get("spoken_steps")
+    if not isinstance(spoken_steps, dict):
+        spoken_steps = {}
+    raw_prev_step = (
+        spoken_steps.get(conversation_id, -1)
+        if conversation_id and conversation_id in spoken_steps
+        else (
+            state.get("last_spoken_step", -1)
+            if conversation_id and state.get("last_conversation_id") == conversation_id
+            else -1
+        )
+    )
     try:
-        prev_spoken_step = int(state.get("last_spoken_step", -1))
+        prev_spoken_step = int(raw_prev_step)
     except (TypeError, ValueError):
         prev_spoken_step = -1
 
-    if (
-        conversation_id
-        and state.get("last_conversation_id") == conversation_id
-        and step_index >= 0
-        and step_index <= prev_spoken_step
-    ):
+    if conversation_id and step_index >= 0 and step_index <= prev_spoken_step:
         return
 
     segments = clean_for_speech_segments(
@@ -115,10 +127,21 @@ def _speak_from_payload(payload: dict, *, action: str, is_stop: bool = False) ->
     if not cleaned:
         return
 
+    if conversation_id:
+        spoken_steps[conversation_id] = step_index
+        if len(spoken_steps) > 30:
+            for old_key in list(spoken_steps.keys())[:-30]:
+                spoken_steps.pop(old_key, None)
+
     state["last_conversation_id"] = conversation_id
     state["last_spoken_step"] = step_index
+    state["spoken_steps"] = spoken_steps
     state["last_user_input"] = str(payload.get("lastUserInput") or "")
     state["last_transcript_path"] = transcript_path
+    if conversation_id and not state.get("focused_conversation_id"):
+        state["focused_conversation_id"] = conversation_id
+    if transcript_path and not state.get("focused_transcript_path"):
+        state["focused_transcript_path"] = transcript_path
     save_state(state)
 
     engine_name, voice_name = _resolve_engine_voice(cfg)

@@ -16,7 +16,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from cleaner import clean_for_speech_segments
-from config import load_config, load_state, save_config
+from config import load_config, load_state, save_config, save_state
 from paths import LIVE_STATE_FILE, WIDGET_PID_FILE, append_log
 from process_ctl import (
     is_mcp_server_running,
@@ -26,7 +26,12 @@ from process_ctl import (
     spawn_speaker,
     stop_playback,
 )
-from transcript import extract_last_assistant_reply, list_assistant_messages
+from transcript import (
+    extract_last_assistant_reply,
+    list_assistant_messages,
+    list_recent_conversations,
+    resolve_active_transcript_path,
+)
 
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _DWMWA_EXTENDED_FRAME_BOUNDS = 9
@@ -308,6 +313,17 @@ def get_window_rect(hwnd: int) -> tuple[int, int, int, int] | None:
     return None
 
 
+def get_window_title(hwnd: int) -> str:
+    if not hwnd:
+        return ""
+    try:
+        buf = ctypes.create_unicode_buffer(512)
+        ctypes.windll.user32.GetWindowTextW(hwnd, buf, 512)
+        return buf.value or ""
+    except Exception:
+        return ""
+
+
 def restore_focus_to_window(hwnd: int) -> None:
     if not hwnd:
         return
@@ -365,6 +381,7 @@ class GravyVozFloatingWidget:
         self._pulse_ticks = 0
         self._caption_visible = False
         self._volume_visible = False
+        self._conv_visible = False
         self._syncing_volume_scale = False
         self._last_render_key: tuple[Any, ...] | None = None
         self._hover_colors: dict[tk.Widget, tuple[str, str, str, str]] = {}
@@ -474,6 +491,20 @@ class GravyVozFloatingWidget:
         )
         self.btn_engine.pack(side="left", padx=(0, 4))
 
+        self.btn_chats = self._make_pill_button(
+            self.row,
+            text="Chat ▾",
+            command=self._on_toggle_conv_picker,
+            bg=bg,
+            hover_bg=_THEME["ghost_hover"],
+            fg=_THEME["text_secondary"],
+            hover_fg=_THEME["text_primary"],
+            padx=7,
+            pady=4,
+            font=("Segoe UI", 8),
+        )
+        self.btn_chats.pack(side="left", padx=(0, 2))
+
         self.btn_volume = self._make_pill_button(
             self.row,
             text="100%",
@@ -580,6 +611,14 @@ class GravyVozFloatingWidget:
             anchor="e",
         )
         self.volume_pct_label.pack(side="left", padx=(4, 0))
+
+        # Collapsible conversation / tab picker
+        self.conv_frame = tk.Frame(self.outer, bg=bg)
+        tk.Frame(self.conv_frame, bg=_THEME["divider"], height=1).pack(
+            fill="x", pady=(4, 5)
+        )
+        self.conv_list_frame = tk.Frame(self.conv_frame, bg=bg)
+        self.conv_list_frame.pack(fill="x")
 
         # Collapsible karaoke reading guide (Antigravity monochrome + blue accent)
         self.guide_frame = tk.Frame(self.outer, bg=bg)
@@ -827,10 +866,17 @@ class GravyVozFloatingWidget:
         if self._last_ag_hwnd:
             self.root.after(40, lambda: restore_focus_to_window(self._last_ag_hwnd))
 
-    def _play_latest_standalone(self) -> None:
+    def _active_ag_title(self) -> str:
+        fg_hwnd, _, exe_name, title = get_foreground_window_info()
+        if fg_hwnd and is_antigravity_window(exe_name, title):
+            self._last_ag_hwnd = fg_hwnd
+            return title
+        return get_window_title(self._last_ag_hwnd)
+
+    def _play_latest_standalone(self, window_title: str = "") -> None:
         cfg = load_config()
         state = load_state()
-        transcript_path = str(state.get("last_transcript_path") or "")
+        transcript_path = resolve_active_transcript_path("", state, window_title=window_title)
         _, messages = list_assistant_messages(transcript_path, limit=1)
         content = ""
         if messages:
@@ -871,8 +917,9 @@ class GravyVozFloatingWidget:
         elif status == "paused":
             send_mcp_command({"action": "resume"})
         else:
-            if not send_mcp_command({"action": "play_latest"}):
-                self._play_latest_standalone()
+            ag_title = self._active_ag_title()
+            if not send_mcp_command({"action": "play_latest", "window_title": ag_title}):
+                self._play_latest_standalone(window_title=ag_title)
         self._restore_ag_focus()
 
     def _on_stop(self) -> None:
@@ -901,6 +948,94 @@ class GravyVozFloatingWidget:
         cfg = load_config()
         cfg["brief_mode"] = not bool(cfg.get("brief_mode", False))
         save_config(cfg)
+        self._restore_ag_focus()
+
+    def _populate_conv_picker(self) -> None:
+        for child in self.conv_list_frame.winfo_children():
+            child.destroy()
+
+        state = load_state()
+        focused_id = str(state.get("focused_conversation_id") or "")
+        focused_tp = str(state.get("focused_transcript_path") or "")
+        convs = list_recent_conversations(limit=7)
+        if not convs:
+            tk.Label(
+                self.conv_list_frame,
+                text="Sin conversaciones recientes",
+                fg=_THEME["text_muted"],
+                bg=_THEME["bg"],
+                font=("Segoe UI", 8),
+                anchor="w",
+                padx=4,
+                pady=3,
+            ).pack(fill="x")
+            return
+
+        for item in convs:
+            cid = str(item.get("conversation_id") or "")
+            tp = str(item.get("transcript_path") or "")
+            raw_title = str(item.get("title") or cid[:8])
+            project = str(item.get("project") or "")
+            age = str(item.get("age") or "")
+            short_title = raw_title[:42].rstrip() + "…" if len(raw_title) > 42 else raw_title
+            meta_bits = [bit for bit in (age, project) if bit]
+            meta_part = f"[{' · '.join(meta_bits)}] " if meta_bits else ""
+            is_selected = (cid and cid == focused_id) or (tp and tp == focused_tp)
+            prefix = "●  " if is_selected else "○  "
+            btn = self._make_pill_button(
+                self.conv_list_frame,
+                text=f"{prefix}{meta_part}{short_title}",
+                command=lambda c=cid, p=tp: self._on_select_conversation(c, p),
+                bg=_THEME["accent_blue_bg"] if is_selected else _THEME["bg"],
+                hover_bg=_THEME["accent_blue_hover"] if is_selected else _THEME["chip_hover"],
+                fg=_THEME["accent_blue_soft"] if is_selected else _THEME["text_secondary"],
+                hover_fg=_THEME["text_primary"],
+                padx=6,
+                pady=3,
+                font=("Segoe UI", 8, "bold" if is_selected else "normal"),
+            )
+            btn.configure(anchor="w")
+            btn.pack(fill="x", pady=1)
+
+    def _on_toggle_conv_picker(self) -> None:
+        cfg = load_config()
+        if self._conv_visible:
+            self.conv_frame.pack_forget()
+            self._conv_visible = False
+        else:
+            self._populate_conv_picker()
+            if self._volume_visible:
+                self.conv_frame.pack(fill="x", after=self.volume_frame)
+            elif self._caption_visible:
+                self.conv_frame.pack(fill="x", before=self.guide_frame)
+            else:
+                self.conv_frame.pack(fill="x")
+            self._conv_visible = True
+        if bool(cfg.get("widget_only_in_antigravity", True)) and self._last_ag_hwnd:
+            self._dock_inside_antigravity(self._last_ag_hwnd, cfg)
+
+    def _on_select_conversation(self, conversation_id: str, transcript_path: str) -> None:
+        state = load_state()
+        if conversation_id:
+            state["focused_conversation_id"] = conversation_id
+        if transcript_path:
+            state["focused_transcript_path"] = transcript_path
+        save_state(state)
+
+        if self._conv_visible:
+            self.conv_frame.pack_forget()
+            self._conv_visible = False
+            cfg = load_config()
+            if bool(cfg.get("widget_only_in_antigravity", True)) and self._last_ag_hwnd:
+                self._dock_inside_antigravity(self._last_ag_hwnd, cfg)
+
+        if not send_mcp_command(
+            {
+                "action": "play_latest",
+                "transcript_path": transcript_path,
+            }
+        ):
+            self._play_latest_standalone()
         self._restore_ag_focus()
 
     def _sync_hotkey_listener(self, should_enable: bool) -> None:

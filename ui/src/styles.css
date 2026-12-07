@@ -423,6 +423,10 @@ body {
   overflow-y: auto;
 }
 
+.gv-conv-row {
+  margin-top: 7px;
+}
+
 .gv-msg-item {
   display: flex;
   align-items: flex-start;

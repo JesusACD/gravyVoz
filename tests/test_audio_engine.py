@@ -779,6 +779,141 @@ class TestAudioEngineAndTranscript(unittest.TestCase):
             )
         )
 
+    def test_multi_window_focus_transcript_and_per_conversation_dedup(self) -> None:
+        import hook
+        from transcript import resolve_active_transcript_path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            brain = Path(tmp)
+            conv_a_logs = brain / "conv-A" / ".system_generated" / "logs"
+            conv_b_logs = brain / "conv-B" / ".system_generated" / "logs"
+            conv_a_logs.mkdir(parents=True)
+            conv_b_logs.mkdir(parents=True)
+
+            tp_a = conv_a_logs / "transcript_full.jsonl"
+            tp_b = conv_b_logs / "transcript_full.jsonl"
+            tp_a.write_text(
+                json.dumps(
+                    {
+                        "step_index": 10,
+                        "source": "MODEL",
+                        "type": "PLANNER_RESPONSE",
+                        "content": "Respuesta ventana A.",
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            tp_b.write_text(
+                json.dumps(
+                    {
+                        "step_index": 5,
+                        "source": "MODEL",
+                        "type": "PLANNER_RESPONSE",
+                        "content": "Respuesta ventana B.",
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            # Active/focused window B must win over stale last_transcript_path from window A
+            resolved = resolve_active_transcript_path(
+                "",
+                {
+                    "last_transcript_path": str(tp_a),
+                    "focused_conversation_id": "conv-B",
+                    "focused_transcript_path": str(tp_b),
+                },
+                brain_dir=brain,
+            )
+            self.assertEqual(Path(resolved), tp_b)
+
+            # Matching window_title takes priority over focused_transcript_path when switching tabs
+            with mock.patch(
+                "transcript.find_conversation_id_for_window_title",
+                return_value="conv-A",
+            ):
+                resolved_by_title = resolve_active_transcript_path(
+                    "",
+                    {
+                        "last_transcript_path": str(tp_b),
+                        "focused_conversation_id": "conv-B",
+                        "focused_transcript_path": str(tp_b),
+                    },
+                    window_title="Ventana A - Antigravity",
+                    brain_dir=brain,
+                )
+            self.assertEqual(Path(resolved_by_title), tp_a)
+
+            # Per-conversation spoken_steps avoids re-reading conv-A after conv-B speaks
+            saved_state: dict = {}
+
+            def fake_load_state():
+                return dict(saved_state)
+
+            def fake_save_state(st: dict):
+                saved_state.clear()
+                saved_state.update(st)
+
+            cfg = {
+                "enabled": True,
+                "engine": "piper",
+                "voice": "es_MX-claude-high",
+                "edge_voice": "es-MX-DaliaNeural",
+                "speed": 1.1,
+                "max_chars": 3500,
+                "interrupt_on_new_prompt": True,
+                "announce_code_blocks": True,
+                "read_progress_updates": True,
+                "only_active_chat": False,
+            }
+
+            with (
+                mock.patch.object(hook, "load_config", return_value=cfg),
+                mock.patch.object(hook, "load_state", side_effect=fake_load_state),
+                mock.patch.object(hook, "save_state", side_effect=fake_save_state),
+                mock.patch.object(hook, "send_mcp_command", return_value=True) as send_mock,
+                mock.patch.object(hook, "MCP_PID_FILE", brain / "missing.pid"),
+            ):
+                hook._handle_pre_invocation(
+                    {
+                        "hookEventName": "PreInvocation",
+                        "conversationId": "conv-B",
+                        "lastUserInput": "",
+                        "transcriptPath": str(tp_b),
+                    }
+                )
+                self.assertEqual(saved_state["focused_conversation_id"], "conv-B")
+                self.assertEqual(saved_state["focused_transcript_path"], str(tp_b))
+
+                hook._handle_post_invocation(
+                    {
+                        "hookEventName": "PostInvocation",
+                        "conversationId": "conv-A",
+                        "transcriptPath": str(tp_a),
+                    }
+                )
+                hook._handle_post_invocation(
+                    {
+                        "hookEventName": "PostInvocation",
+                        "conversationId": "conv-B",
+                        "transcriptPath": str(tp_b),
+                    }
+                )
+                self.assertEqual(send_mock.call_count, 2)
+
+                # Stop for conv-A at same step 10 must still be deduplicated
+                hook._handle_stop(
+                    {
+                        "hookEventName": "Stop",
+                        "terminationReason": "NO_TOOL_CALL",
+                        "conversationId": "conv-A",
+                        "transcriptPath": str(tp_a),
+                    }
+                )
+                self.assertEqual(send_mock.call_count, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

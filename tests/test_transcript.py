@@ -82,6 +82,60 @@ class TestTranscript(unittest.TestCase):
                 extract_last_assistant_reply(str(p)), (1, "Solo compacto disponible.")
             )
 
+    def test_list_recent_conversations_strips_user_request_tags(self) -> None:
+        import os
+        from transcript import list_recent_conversations
+
+        with tempfile.TemporaryDirectory() as tmp:
+            brain = Path(tmp)
+            c1 = brain / "conv-1" / ".system_generated" / "logs"
+            c2 = brain / "conv-2" / ".system_generated" / "logs"
+            c1.mkdir(parents=True)
+            c2.mkdir(parents=True)
+
+            f1 = c1 / "transcript_full.jsonl"
+            f1.write_text(
+                json.dumps(
+                    {
+                        "type": "USER_INPUT",
+                        "content": "<USER_REQUEST>\nPrimer chat de prueba\n</USER_REQUEST>\n<ADDITIONAL_METADATA>x</ADDITIONAL_METADATA>",
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            f2 = c2 / "transcript_full.jsonl"
+            f2.write_text(
+                "\n".join(
+                    [
+                        json.dumps(
+                            {
+                                "type": "USER_INPUT",
+                                "content": "<USER_REQUEST>\n/plan Segundo chat reciente\n</USER_REQUEST>",
+                            }
+                        ),
+                        json.dumps(
+                            {
+                                "source": "MODEL",
+                                "type": "PLANNER_RESPONSE",
+                                "content": "### Listo\nLa última respuesta del segundo chat en d:\\Dev\\gravyVoz\\scripts\\hook.py.",
+                            }
+                        ),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            os.utime(f1, (1000, 1000))
+            os.utime(f2, (2000, 2000))
+
+            convs = list_recent_conversations(limit=10, brain_dir=brain)
+            self.assertEqual(len(convs), 2)
+            self.assertEqual(convs[0]["conversation_id"], "conv-2")
+            self.assertEqual(convs[0]["project"], "gravyVoz")
+            self.assertIn("última respuesta del segundo chat", convs[0]["title"])
+            self.assertEqual(convs[1]["title"], "Primer chat de prueba")
+
 
 if __name__ == "__main__":
     unittest.main()
