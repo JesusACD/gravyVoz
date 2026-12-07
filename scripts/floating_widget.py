@@ -382,6 +382,7 @@ class GravyVozFloatingWidget:
         self._caption_visible = False
         self._volume_visible = False
         self._conv_visible = False
+        self._collapsed = False
         self._syncing_volume_scale = False
         self._last_render_key: tuple[Any, ...] | None = None
         self._hover_colors: dict[tk.Widget, tuple[str, str, str, str]] = {}
@@ -445,12 +446,15 @@ class GravyVozFloatingWidget:
         )
         self.btn_stop.pack(side="left", padx=(0, 4))
 
-        tk.Frame(self.row, bg=_THEME["divider"], width=1, height=16).pack(
+        self.extra_row = tk.Frame(self.row, bg=bg)
+        self.extra_row.pack(side="left")
+
+        tk.Frame(self.extra_row, bg=_THEME["divider"], width=1, height=16).pack(
             side="left", padx=(2, 6), pady=3
         )
 
         self.btn_auto = self._make_pill_button(
-            self.row,
+            self.extra_row,
             text="• Auto",
             command=self._on_toggle_auto,
             bg=_THEME["accent_blue_bg"],
@@ -464,7 +468,7 @@ class GravyVozFloatingWidget:
         self.btn_auto.pack(side="left", padx=(0, 4))
 
         self.btn_brief = self._make_pill_button(
-            self.row,
+            self.extra_row,
             text="Breve",
             command=self._on_toggle_brief,
             bg=bg,
@@ -478,7 +482,7 @@ class GravyVozFloatingWidget:
         self.btn_brief.pack(side="left", padx=(0, 4))
 
         self.btn_engine = self._make_pill_button(
-            self.row,
+            self.extra_row,
             text="Edge",
             command=self._on_toggle_engine,
             bg=_THEME["chip_bg"],
@@ -492,7 +496,7 @@ class GravyVozFloatingWidget:
         self.btn_engine.pack(side="left", padx=(0, 4))
 
         self.btn_chats = self._make_pill_button(
-            self.row,
+            self.extra_row,
             text="Chat ▾",
             command=self._on_toggle_conv_picker,
             bg=bg,
@@ -506,7 +510,7 @@ class GravyVozFloatingWidget:
         self.btn_chats.pack(side="left", padx=(0, 2))
 
         self.btn_volume = self._make_pill_button(
-            self.row,
+            self.extra_row,
             text="100%",
             command=self._on_toggle_volume_bar,
             bg=bg,
@@ -519,6 +523,20 @@ class GravyVozFloatingWidget:
         )
         self.btn_volume.pack(side="left", padx=(0, 2))
         self.btn_volume.bind("<MouseWheel>", self._on_volume_wheel)
+
+        self.btn_collapse = self._make_pill_button(
+            self.row,
+            text="◂",
+            command=self._on_toggle_collapse,
+            bg=bg,
+            hover_bg=_THEME["ghost_hover"],
+            fg=_THEME["text_muted"],
+            hover_fg=_THEME["text_primary"],
+            padx=5,
+            pady=4,
+            font=("Segoe UI", 8, "bold"),
+        )
+        self.btn_collapse.pack(side="left", padx=(0, 1))
 
         self.btn_close = self._make_pill_button(
             self.row,
@@ -950,6 +968,37 @@ class GravyVozFloatingWidget:
         save_config(cfg)
         self._restore_ag_focus()
 
+    def _apply_collapsed_layout(self, collapsed: bool) -> bool:
+        if collapsed == self._collapsed:
+            return False
+        self._collapsed = collapsed
+        if collapsed:
+            self.extra_row.pack_forget()
+            if self._volume_visible:
+                self.volume_frame.pack_forget()
+                self._volume_visible = False
+            if self._conv_visible:
+                self.conv_frame.pack_forget()
+                self._conv_visible = False
+            if self._caption_visible:
+                self.guide_frame.pack_forget()
+                self._caption_visible = False
+            self.btn_collapse.configure(text="▸")
+        else:
+            self.extra_row.pack(side="left", before=self.btn_collapse)
+            self.btn_collapse.configure(text="◂")
+        return True
+
+    def _on_toggle_collapse(self) -> None:
+        cfg = load_config()
+        new_val = not bool(cfg.get("widget_collapsed", False))
+        cfg["widget_collapsed"] = new_val
+        save_config(cfg)
+        if self._apply_collapsed_layout(new_val):
+            if bool(cfg.get("widget_only_in_antigravity", True)) and self._last_ag_hwnd:
+                self._dock_inside_antigravity(self._last_ag_hwnd, cfg)
+        self._restore_ag_focus()
+
     def _populate_conv_picker(self) -> None:
         for child in self.conv_list_frame.winfo_children():
             child.destroy()
@@ -1308,6 +1357,7 @@ class GravyVozFloatingWidget:
 
             enabled = bool(cfg.get("enabled", True))
             brief_mode = bool(cfg.get("brief_mode", False))
+            collapsed = bool(cfg.get("widget_collapsed", False))
             engine_name = str(cfg.get("engine") or "piper")
             volume_val = round(float(cfg.get("volume", 1.0)), 2)
             chunk_idx = int(live.get("chunk_index") or 0)
@@ -1333,7 +1383,11 @@ class GravyVozFloatingWidget:
             else:
                 dot_color = _THEME["text_muted"]
 
-            show_guide = status in ("playing", "paused") and bool(current_text)
+            show_guide = (
+                not collapsed
+                and status in ("playing", "paused")
+                and bool(current_text)
+            )
             guide_key = (
                 (
                     chunk_idx,
@@ -1352,6 +1406,7 @@ class GravyVozFloatingWidget:
                 status,
                 enabled,
                 brief_mode,
+                collapsed,
                 engine_name,
                 volume_val,
                 dot_color,
@@ -1359,6 +1414,7 @@ class GravyVozFloatingWidget:
             )
             if render_key != self._last_render_key:
                 self._last_render_key = render_key
+                collapse_toggled = self._apply_collapsed_layout(collapsed)
                 self.dot.configure(fg=dot_color)
 
                 if status == "playing":
@@ -1458,7 +1514,7 @@ class GravyVozFloatingWidget:
                     self._caption_visible = False
                     caption_toggled = True
 
-                if caption_toggled and bool(cfg.get("widget_only_in_antigravity", True)) and self._last_ag_hwnd:
+                if (caption_toggled or collapse_toggled) and bool(cfg.get("widget_only_in_antigravity", True)) and self._last_ag_hwnd:
                     self._dock_inside_antigravity(self._last_ag_hwnd, cfg)
         except Exception as exc:
             append_log(f"floating_widget poll error: {exc!r}")
