@@ -29,9 +29,43 @@ from transcript import extract_last_assistant_reply, list_assistant_messages
 
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _DWMWA_EXTENDED_FRAME_BOUNDS = 9
+_DWMWA_WINDOW_CORNER_PREFERENCE = 33
+_DWMWA_BORDER_COLOR = 34
+_DWMWCP_ROUND = 2
 _SWP_NOSIZE = 0x0001
 _SWP_NOZORDER = 0x0004
 _SWP_NOACTIVATE = 0x0010
+
+# Antigravity obsidian-carbon design tokens
+_THEME = {
+    "bg": "#17181B",
+    "border_hex": "#2C2E35",
+    "border_colorref": 0x00352E2C,  # COLORREF 0x00BBGGRR for #2C2E35
+    "divider": "#25272E",
+    "chip_bg": "#22242A",
+    "chip_hover": "#2C2F37",
+    "ghost_hover": "#22242A",
+    "text_primary": "#ECEEF2",
+    "text_secondary": "#9A9EA8",
+    "text_muted": "#636772",
+    "primary_bg": "#F1F3F5",
+    "primary_hover": "#FFFFFF",
+    "primary_fg": "#111215",
+    "accent_blue": "#5E9BFF",
+    "accent_blue_soft": "#8AB4FF",
+    "accent_blue_bg": "#1E2533",
+    "accent_blue_hover": "#263044",
+    "paused_bg": "#26231D",
+    "paused_hover": "#312C22",
+    "paused_fg": "#FBBF24",
+    "danger_fg": "#F87171",
+    "danger_hover_bg": "#2A1F23",
+    "word_done": "#5A5E68",
+    "word_active_fg": "#F3F4F6",
+    "word_active_bg": "#242B3A",
+    "word_next": "#A8ACB6",
+    "progress_track": "#24262D",
+}
 
 
 def is_antigravity_window(exe_name: str, title: str) -> bool:
@@ -131,6 +165,30 @@ def _enable_dpi_awareness() -> None:
         ctypes.windll.shcore.SetProcessDpiAwareness(1)
     except Exception:
         pass
+
+
+def _apply_dwm_rounded_style(hwnd: int) -> bool:
+    if not hwnd:
+        return False
+    try:
+        dwm = ctypes.windll.dwmapi
+        pref = wintypes.DWORD(_DWMWCP_ROUND)
+        hr1 = dwm.DwmSetWindowAttribute(
+            wintypes.HWND(hwnd),
+            wintypes.DWORD(_DWMWA_WINDOW_CORNER_PREFERENCE),
+            ctypes.byref(pref),
+            ctypes.sizeof(pref),
+        )
+        border = wintypes.DWORD(_THEME["border_colorref"])
+        dwm.DwmSetWindowAttribute(
+            wintypes.HWND(hwnd),
+            wintypes.DWORD(_DWMWA_BORDER_COLOR),
+            ctypes.byref(border),
+            ctypes.sizeof(border),
+        )
+        return hr1 == 0
+    except Exception:
+        return False
 
 
 def get_virtual_screen_rect() -> tuple[int, int, int, int]:
@@ -238,6 +296,7 @@ def _read_live_state() -> dict[str, Any]:
         "chunk_index": 0,
         "total_chunks": 0,
         "current_text": "",
+        "current_section": "",
         "engine": "piper",
         "voice": "",
     }
@@ -253,21 +312,23 @@ def _read_live_state() -> dict[str, Any]:
 
 
 class GravyVozFloatingWidget:
-    """Always-on-top frameless floating control pill for GravyVoz."""
+    """Antigravity-styled frameless floating control pill for GravyVoz."""
 
     def __init__(self) -> None:
+        bg = _THEME["bg"]
         self.root = tk.Tk()
         self.root.title("GravyVoz Control")
         self.root.overrideredirect(True)
         self.root.attributes("-topmost", True)
-        self.root.attributes("-alpha", 0.94)
-        self.root.configure(bg="#2f3646")
+        self.root.attributes("-alpha", 0.96)
+        self.root.configure(bg=bg)
 
         self._my_pid = os.getpid()
         self._drag_origin_x = 0
         self._drag_origin_y = 0
         self._dragging = False
         self._visible = False
+        self._dwm_applied = False
         self._last_ag_hwnd = 0
         self._last_dock_state: tuple[Any, ...] | None = None
         self._pulse_phase = False
@@ -276,19 +337,20 @@ class GravyVozFloatingWidget:
         self._volume_visible = False
         self._syncing_volume_scale = False
         self._last_render_key: tuple[Any, ...] | None = None
+        self._hover_colors: dict[tk.Widget, tuple[str, str, str, str]] = {}
 
-        self.outer = tk.Frame(self.root, bg="#161922", padx=8, pady=6)
-        self.outer.pack(fill="both", expand=True, padx=1, pady=1)
+        self.outer = tk.Frame(self.root, bg=bg, padx=10, pady=7)
+        self.outer.pack(fill="both", expand=True)
 
-        self.row = tk.Frame(self.outer, bg="#161922")
+        self.row = tk.Frame(self.outer, bg=bg)
         self.row.pack(fill="x")
 
         self.grip = tk.Label(
             self.row,
             text="⋮⋮",
-            fg="#64748b",
-            bg="#161922",
-            font=("Segoe UI", 10, "bold"),
+            fg=_THEME["text_muted"],
+            bg=bg,
+            font=("Segoe UI", 9, "bold"),
             cursor="fleur",
             padx=2,
         )
@@ -297,149 +359,149 @@ class GravyVozFloatingWidget:
         self.dot = tk.Label(
             self.row,
             text="●",
-            fg="#64748b",
-            bg="#161922",
-            font=("Segoe UI", 11),
+            fg=_THEME["text_muted"],
+            bg=bg,
+            font=("Segoe UI", 8),
             cursor="fleur",
-            padx=3,
+            padx=4,
         )
         self.dot.pack(side="left")
 
-        self.btn_play_pause = tk.Button(
+        self.btn_play_pause = self._make_pill_button(
             self.row,
-            text="▶ Leer",
+            text="▶  Leer",
             command=self._on_play_pause,
-            bg="#2563eb",
-            fg="#ffffff",
-            activebackground="#1d4ed8",
-            activeforeground="#ffffff",
-            relief="flat",
-            bd=0,
-            padx=9,
-            pady=3,
-            font=("Segoe UI", 9, "bold"),
-            cursor="hand2",
+            bg=_THEME["primary_bg"],
+            hover_bg=_THEME["primary_hover"],
+            fg=_THEME["primary_fg"],
+            hover_fg=_THEME["primary_fg"],
+            padx=11,
+            pady=4,
+            font=("Segoe UI", 8, "bold"),
         )
-        self.btn_play_pause.pack(side="left", padx=(3, 4))
+        self.btn_play_pause.pack(side="left", padx=(2, 6))
 
-        self.btn_stop = tk.Button(
+        self.btn_stop = self._make_pill_button(
             self.row,
-            text="⏹",
+            text="■",
             command=self._on_stop,
-            bg="#232836",
-            fg="#f87171",
-            activebackground="#3b2329",
-            activeforeground="#fca5a5",
-            relief="flat",
-            bd=0,
+            bg=bg,
+            hover_bg=_THEME["danger_hover_bg"],
+            fg=_THEME["text_secondary"],
+            hover_fg=_THEME["danger_fg"],
             padx=7,
-            pady=3,
-            font=("Segoe UI", 9, "bold"),
-            cursor="hand2",
+            pady=4,
+            font=("Segoe UI", 8),
         )
         self.btn_stop.pack(side="left", padx=(0, 4))
 
-        self.btn_auto = tk.Button(
+        tk.Frame(self.row, bg=_THEME["divider"], width=1, height=16).pack(
+            side="left", padx=(2, 6), pady=3
+        )
+
+        self.btn_auto = self._make_pill_button(
             self.row,
-            text="Auto",
+            text="• Auto",
             command=self._on_toggle_auto,
-            bg="#1e3a5f",
-            fg="#93c5fd",
-            activebackground="#2563eb",
-            activeforeground="#ffffff",
-            relief="flat",
-            bd=0,
-            padx=7,
-            pady=3,
+            bg=_THEME["accent_blue_bg"],
+            hover_bg=_THEME["accent_blue_hover"],
+            fg=_THEME["accent_blue_soft"],
+            hover_fg=_THEME["text_primary"],
+            padx=8,
+            pady=4,
             font=("Segoe UI", 8, "bold"),
-            cursor="hand2",
         )
         self.btn_auto.pack(side="left", padx=(0, 4))
 
-        self.btn_engine = tk.Button(
+        self.btn_engine = self._make_pill_button(
             self.row,
-            text="⚡",
+            text="Edge",
             command=self._on_toggle_engine,
-            bg="#232836",
-            fg="#e2e8f0",
-            activebackground="#334155",
-            activeforeground="#ffffff",
-            relief="flat",
-            bd=0,
-            padx=7,
-            pady=3,
-            font=("Segoe UI", 9),
-            cursor="hand2",
+            bg=_THEME["chip_bg"],
+            hover_bg=_THEME["chip_hover"],
+            fg=_THEME["text_secondary"],
+            hover_fg=_THEME["text_primary"],
+            padx=8,
+            pady=4,
+            font=("Segoe UI", 8, "bold"),
         )
         self.btn_engine.pack(side="left", padx=(0, 4))
 
-        self.btn_volume = tk.Button(
+        self.btn_volume = self._make_pill_button(
             self.row,
-            text="🔉",
+            text="100%",
             command=self._on_toggle_volume_bar,
-            bg="#232836",
-            fg="#e2e8f0",
-            activebackground="#334155",
-            activeforeground="#ffffff",
-            relief="flat",
-            bd=0,
-            padx=6,
-            pady=3,
-            font=("Segoe UI", 9),
-            cursor="hand2",
+            bg=bg,
+            hover_bg=_THEME["ghost_hover"],
+            fg=_THEME["text_secondary"],
+            hover_fg=_THEME["text_primary"],
+            padx=7,
+            pady=4,
+            font=("Segoe UI", 8),
         )
-        self.btn_volume.pack(side="left", padx=(0, 4))
+        self.btn_volume.pack(side="left", padx=(0, 2))
         self.btn_volume.bind("<MouseWheel>", self._on_volume_wheel)
 
-        self.btn_close = tk.Button(
+        self.btn_close = self._make_pill_button(
             self.row,
-            text="×",
+            text="✕",
             command=self._on_close,
-            bg="#161922",
-            fg="#64748b",
-            activebackground="#232836",
-            activeforeground="#e2e8f0",
-            relief="flat",
-            bd=0,
-            padx=5,
-            pady=2,
-            font=("Segoe UI", 10, "bold"),
-            cursor="hand2",
+            bg=bg,
+            hover_bg=_THEME["ghost_hover"],
+            fg=_THEME["text_muted"],
+            hover_fg=_THEME["text_primary"],
+            padx=6,
+            pady=4,
+            font=("Segoe UI", 8),
         )
         self.btn_close.pack(side="left")
 
-        self.volume_frame = tk.Frame(self.outer, bg="#161922")
-        self.btn_vol_down = tk.Button(
-            self.volume_frame,
+        # Collapsible volume bar (Antigravity monochrome style)
+        self.volume_frame = tk.Frame(self.outer, bg=bg)
+        tk.Frame(self.volume_frame, bg=_THEME["divider"], height=1).pack(
+            fill="x", pady=(4, 6)
+        )
+        vol_row = tk.Frame(self.volume_frame, bg=bg)
+        vol_row.pack(fill="x")
+
+        vol_title = tk.Label(
+            vol_row,
+            text="Volumen",
+            fg=_THEME["text_muted"],
+            bg=bg,
+            font=("Segoe UI", 8),
+            padx=2,
+        )
+        vol_title.pack(side="left", padx=(0, 6))
+
+        self.btn_vol_down = self._make_pill_button(
+            vol_row,
             text="−",
             command=lambda: self._step_volume(-0.1),
-            bg="#232836",
-            fg="#e2e8f0",
-            activebackground="#334155",
-            activeforeground="#ffffff",
-            relief="flat",
-            bd=0,
+            bg=_THEME["chip_bg"],
+            hover_bg=_THEME["chip_hover"],
+            fg=_THEME["text_secondary"],
+            hover_fg=_THEME["text_primary"],
             padx=6,
             pady=1,
-            font=("Segoe UI", 9, "bold"),
-            cursor="hand2",
+            font=("Segoe UI", 8, "bold"),
         )
         self.btn_vol_down.pack(side="left")
 
         self.volume_scale = tk.Scale(
-            self.volume_frame,
+            vol_row,
             from_=0,
             to=150,
             resolution=5,
             orient="horizontal",
             showvalue=False,
-            length=150,
-            sliderlength=12,
-            width=8,
-            bg="#161922",
-            fg="#38bdf8",
-            troughcolor="#232836",
-            activebackground="#38bdf8",
+            length=135,
+            sliderlength=11,
+            width=6,
+            bg=bg,
+            fg=_THEME["text_primary"],
+            troughcolor=_THEME["chip_bg"],
+            activebackground=_THEME["accent_blue"],
             highlightthickness=0,
             bd=0,
             command=self._on_volume_scale_changed,
@@ -447,83 +509,84 @@ class GravyVozFloatingWidget:
         self.volume_scale.pack(side="left", fill="x", expand=True, padx=6)
         self.volume_scale.bind("<MouseWheel>", self._on_volume_wheel)
 
-        self.btn_vol_up = tk.Button(
-            self.volume_frame,
+        self.btn_vol_up = self._make_pill_button(
+            vol_row,
             text="+",
             command=lambda: self._step_volume(0.1),
-            bg="#232836",
-            fg="#e2e8f0",
-            activebackground="#334155",
-            activeforeground="#ffffff",
-            relief="flat",
-            bd=0,
+            bg=_THEME["chip_bg"],
+            hover_bg=_THEME["chip_hover"],
+            fg=_THEME["text_secondary"],
+            hover_fg=_THEME["text_primary"],
             padx=6,
             pady=1,
-            font=("Segoe UI", 9, "bold"),
-            cursor="hand2",
+            font=("Segoe UI", 8, "bold"),
         )
         self.btn_vol_up.pack(side="left")
 
         self.volume_pct_label = tk.Label(
-            self.volume_frame,
+            vol_row,
             text="100%",
-            fg="#93c5fd",
-            bg="#161922",
+            fg=_THEME["text_secondary"],
+            bg=bg,
             font=("Segoe UI", 8, "bold"),
             width=5,
             anchor="e",
         )
         self.volume_pct_label.pack(side="left", padx=(4, 0))
 
-        self.guide_frame = tk.Frame(self.outer, bg="#161922")
+        # Collapsible karaoke reading guide (Antigravity monochrome + blue accent)
+        self.guide_frame = tk.Frame(self.outer, bg=bg)
+        tk.Frame(self.guide_frame, bg=_THEME["divider"], height=1).pack(
+            fill="x", pady=(5, 5)
+        )
         self.section_label = tk.Label(
             self.guide_frame,
             text="",
-            fg="#7dd3fc",
-            bg="#161922",
+            fg=_THEME["accent_blue_soft"],
+            bg=bg,
             font=("Segoe UI", 8, "bold"),
             anchor="w",
             justify="left",
             padx=2,
         )
-        self.section_label.pack(fill="x", pady=(0, 1))
+        self.section_label.pack(fill="x", pady=(0, 2))
+
         self.guide_text = tk.Text(
             self.guide_frame,
             height=2,
-            width=42,
+            width=44,
             wrap="word",
             relief="flat",
             bd=0,
             highlightthickness=0,
-            bg="#161922",
-            fg="#cbd5e1",
+            bg=bg,
+            fg=_THEME["word_next"],
             padx=2,
-            pady=2,
+            pady=1,
             font=("Segoe UI", 8),
             cursor="arrow",
             state="disabled",
             takefocus=0,
         )
-        self.guide_text.tag_configure("counter", foreground="#64748b", font=("Segoe UI", 8, "bold"))
-        self.guide_text.tag_configure("ellipsis", foreground="#475569")
-        self.guide_text.tag_configure("done", foreground="#64748b")
+        self.guide_text.tag_configure("ellipsis", foreground=_THEME["text_muted"])
+        self.guide_text.tag_configure("done", foreground=_THEME["word_done"])
         self.guide_text.tag_configure(
             "active",
-            foreground="#f8fafc",
-            background="#1e3a5f",
+            foreground=_THEME["word_active_fg"],
+            background=_THEME["word_active_bg"],
             font=("Segoe UI", 8, "bold"),
         )
-        self.guide_text.tag_configure("next", foreground="#cbd5e1")
+        self.guide_text.tag_configure("next", foreground=_THEME["word_next"])
         self.guide_text.pack(fill="x")
 
         self.progress_canvas = tk.Canvas(
             self.guide_frame,
             height=2,
-            bg="#222736",
+            bg=_THEME["progress_track"],
             highlightthickness=0,
             bd=0,
         )
-        self.progress_canvas.pack(fill="x", pady=(3, 0))
+        self.progress_canvas.pack(fill="x", pady=(4, 0))
 
         for drag_widget in (self.grip, self.dot):
             drag_widget.bind("<ButtonPress-1>", self._start_drag)
@@ -533,6 +596,83 @@ class GravyVozFloatingWidget:
         self._apply_initial_position()
         self.root.withdraw()
         self._poll()
+
+    def _make_pill_button(
+        self,
+        parent: tk.Widget,
+        *,
+        text: str,
+        command: Any,
+        bg: str,
+        hover_bg: str,
+        fg: str,
+        hover_fg: str,
+        padx: int,
+        pady: int,
+        font: tuple[Any, ...],
+    ) -> tk.Button:
+        btn = tk.Button(
+            parent,
+            text=text,
+            command=command,
+            bg=bg,
+            fg=fg,
+            activebackground=hover_bg,
+            activeforeground=hover_fg,
+            relief="flat",
+            bd=0,
+            highlightthickness=0,
+            padx=padx,
+            pady=pady,
+            font=font,
+            cursor="hand2",
+            takefocus=0,
+        )
+        self._set_button_style(btn, bg=bg, hover_bg=hover_bg, fg=fg, hover_fg=hover_fg)
+        btn.bind("<Enter>", lambda _, b=btn: self._on_btn_hover(b, True))
+        btn.bind("<Leave>", lambda _, b=btn: self._on_btn_hover(b, False))
+        return btn
+
+    def _set_button_style(
+        self,
+        btn: tk.Button,
+        *,
+        bg: str,
+        hover_bg: str,
+        fg: str,
+        hover_fg: str,
+        text: str | None = None,
+    ) -> None:
+        self._hover_colors[btn] = (bg, hover_bg, fg, hover_fg)
+        kwargs: dict[str, Any] = {
+            "bg": bg,
+            "fg": fg,
+            "activebackground": hover_bg,
+            "activeforeground": hover_fg,
+        }
+        if text is not None:
+            kwargs["text"] = text
+        btn.configure(**kwargs)
+
+    def _on_btn_hover(self, btn: tk.Button, entered: bool) -> None:
+        colors = self._hover_colors.get(btn)
+        if not colors:
+            return
+        bg, hover_bg, fg, hover_fg = colors
+        btn.configure(bg=hover_bg if entered else bg, fg=hover_fg if entered else fg)
+
+    def _ensure_dwm_chrome(self) -> None:
+        if self._dwm_applied:
+            return
+        try:
+            self.root.update_idletasks()
+            u32 = ctypes.windll.user32
+            hwnd = self.root.winfo_id()
+            top_hwnd = u32.GetParent(hwnd) or hwnd
+            if _apply_dwm_rounded_style(top_hwnd):
+                self._dwm_applied = True
+        except Exception:
+            pass
 
     def _widget_size(self) -> tuple[int, int]:
         self.root.update_idletasks()
@@ -568,7 +708,11 @@ class GravyVozFloatingWidget:
             cx, cy = clamp_inside_rect(x, y, w, h, vrect, pad_x=8, pad_top=8, pad_bottom=40)
         else:
             cx, cy = compute_docked_position(
-                vrect, w, h, int(cfg.get("widget_offset_right", 24)), int(cfg.get("widget_offset_bottom", 76))
+                vrect,
+                w,
+                h,
+                int(cfg.get("widget_offset_right", 24)),
+                int(cfg.get("widget_offset_bottom", 76)),
             )
         self._move_window(cx, cy)
 
@@ -601,7 +745,9 @@ class GravyVozFloatingWidget:
                 raw_x, raw_y = clamp_inside_rect(raw_x, raw_y, w, h, ag_rect)
         else:
             vrect = get_virtual_screen_rect()
-            raw_x, raw_y = clamp_inside_rect(raw_x, raw_y, w, h, vrect, pad_x=0, pad_top=0, pad_bottom=32)
+            raw_x, raw_y = clamp_inside_rect(
+                raw_x, raw_y, w, h, vrect, pad_x=0, pad_top=0, pad_bottom=32
+            )
         self._move_window(raw_x, raw_y)
 
     def _end_drag(self, _: tk.Event[Any]) -> None:
@@ -659,7 +805,13 @@ class GravyVozFloatingWidget:
             if engine_name == "edge"
             else str(cfg.get("voice") or "es_MX-claude-high")
         )
-        spawn_speaker(cleaned, engine=engine_name, voice=voice_name, speed=float(cfg["speed"]))
+        spawn_speaker(
+            cleaned,
+            engine=engine_name,
+            voice=voice_name,
+            speed=float(cfg["speed"]),
+            volume=float(cfg.get("volume", 1.0)),
+        )
 
     def _on_play_pause(self) -> None:
         live = _read_live_state()
@@ -695,6 +847,13 @@ class GravyVozFloatingWidget:
         save_config(cfg)
         self._restore_ag_focus()
 
+    @staticmethod
+    def _volume_label(vol: float) -> str:
+        pct = int(round(vol * 100))
+        if pct <= 0:
+            return "Mute"
+        return f"Vol {pct}%"
+
     def _apply_volume(self, new_vol: float) -> None:
         clamped = round(max(0.0, min(1.5, float(new_vol))), 2)
         cfg = load_config()
@@ -703,17 +862,7 @@ class GravyVozFloatingWidget:
         send_mcp_command({"action": "set_volume", "volume": clamped})
         pct = int(round(clamped * 100))
         self.volume_pct_label.configure(text=f"{pct}%")
-        self.btn_volume.configure(text=self._volume_icon(clamped))
-
-    @staticmethod
-    def _volume_icon(vol: float) -> str:
-        if vol <= 0.01:
-            return "🔇"
-        if vol <= 0.45:
-            return "🔈"
-        if vol <= 1.05:
-            return "🔉"
-        return "🔊"
+        self.btn_volume.configure(text=self._volume_label(clamped))
 
     def _on_toggle_volume_bar(self) -> None:
         cfg = load_config()
@@ -729,9 +878,9 @@ class GravyVozFloatingWidget:
                 self._syncing_volume_scale = False
             self.volume_pct_label.configure(text=f"{int(round(vol * 100))}%")
             if self._caption_visible:
-                self.volume_frame.pack(fill="x", pady=(4, 0), before=self.guide_frame)
+                self.volume_frame.pack(fill="x", before=self.guide_frame)
             else:
-                self.volume_frame.pack(fill="x", pady=(4, 0))
+                self.volume_frame.pack(fill="x")
             self._volume_visible = True
         if bool(cfg.get("widget_only_in_antigravity", True)) and self._last_ag_hwnd:
             self._dock_inside_antigravity(self._last_ag_hwnd, cfg)
@@ -794,6 +943,7 @@ class GravyVozFloatingWidget:
         if not self._visible:
             self.root.deiconify()
             self.root.attributes("-topmost", True)
+            self._ensure_dwm_chrome()
             self._visible = True
 
     def _render_karaoke_guide(
@@ -841,11 +991,13 @@ class GravyVozFloatingWidget:
         self.guide_text.configure(state="disabled")
 
         self.progress_canvas.update_idletasks()
-        bar_w = max(self.progress_canvas.winfo_width(), 220)
+        bar_w = max(self.progress_canvas.winfo_width(), 240)
         fill_w = max(0, min(bar_w, int(bar_w * max(0.0, min(1.0, overall_progress)))))
         self.progress_canvas.delete("all")
         if fill_w > 0:
-            self.progress_canvas.create_rectangle(0, 0, fill_w, 2, fill="#38bdf8", outline="")
+            self.progress_canvas.create_rectangle(
+                0, 0, fill_w, 2, fill=_THEME["accent_blue"], outline=""
+            )
 
     def _poll(self) -> None:
         next_delay = 220
@@ -881,13 +1033,15 @@ class GravyVozFloatingWidget:
                 self._pulse_phase = not self._pulse_phase
 
             if status == "playing":
-                dot_color = "#4ade80" if self._pulse_phase else "#16a34a"
+                dot_color = (
+                    _THEME["accent_blue_soft"] if self._pulse_phase else _THEME["accent_blue"]
+                )
             elif status == "paused":
-                dot_color = "#f59e0b"
+                dot_color = _THEME["paused_fg"]
             elif not enabled:
-                dot_color = "#ef4444"
+                dot_color = _THEME["danger_fg"]
             else:
-                dot_color = "#64748b"
+                dot_color = _THEME["text_muted"]
 
             show_guide = status in ("playing", "paused") and bool(current_text)
             guide_key = (
@@ -909,25 +1063,54 @@ class GravyVozFloatingWidget:
                 self.dot.configure(fg=dot_color)
 
                 if status == "playing":
-                    self.btn_play_pause.configure(
-                        text="⏸ Pausar", bg="#16a34a", activebackground="#15803d"
+                    self._set_button_style(
+                        self.btn_play_pause,
+                        text="⏸  Pausar",
+                        bg=_THEME["chip_bg"],
+                        hover_bg=_THEME["chip_hover"],
+                        fg=_THEME["text_primary"],
+                        hover_fg=_THEME["text_primary"],
                     )
                 elif status == "paused":
-                    self.btn_play_pause.configure(
-                        text="▶ Seguir", bg="#d97706", activebackground="#b45309"
+                    self._set_button_style(
+                        self.btn_play_pause,
+                        text="▶  Seguir",
+                        bg=_THEME["paused_bg"],
+                        hover_bg=_THEME["paused_hover"],
+                        fg=_THEME["paused_fg"],
+                        hover_fg=_THEME["paused_fg"],
                     )
                 else:
-                    self.btn_play_pause.configure(
-                        text="▶ Leer", bg="#2563eb", activebackground="#1d4ed8"
+                    self._set_button_style(
+                        self.btn_play_pause,
+                        text="▶  Leer",
+                        bg=_THEME["primary_bg"],
+                        hover_bg=_THEME["primary_hover"],
+                        fg=_THEME["primary_fg"],
+                        hover_fg=_THEME["primary_fg"],
                     )
 
                 if enabled:
-                    self.btn_auto.configure(text="Auto ON", bg="#1e3a5f", fg="#93c5fd")
+                    self._set_button_style(
+                        self.btn_auto,
+                        text="• Auto",
+                        bg=_THEME["accent_blue_bg"],
+                        hover_bg=_THEME["accent_blue_hover"],
+                        fg=_THEME["accent_blue_soft"],
+                        hover_fg=_THEME["text_primary"],
+                    )
                 else:
-                    self.btn_auto.configure(text="Auto OFF", bg="#2a1f26", fg="#f87171")
+                    self._set_button_style(
+                        self.btn_auto,
+                        text="Auto",
+                        bg=_THEME["bg"],
+                        hover_bg=_THEME["ghost_hover"],
+                        fg=_THEME["text_muted"],
+                        hover_fg=_THEME["text_secondary"],
+                    )
 
-                self.btn_engine.configure(text="🌐" if engine_name == "edge" else "⚡")
-                self.btn_volume.configure(text=self._volume_icon(volume_val))
+                self.btn_engine.configure(text="Edge" if engine_name == "edge" else "Piper")
+                self.btn_volume.configure(text=self._volume_label(volume_val))
                 vol_pct = int(round(volume_val * 100))
                 self.volume_pct_label.configure(text=f"{vol_pct}%")
                 if self._volume_visible and int(self.volume_scale.get()) != vol_pct:
@@ -940,7 +1123,7 @@ class GravyVozFloatingWidget:
                 caption_toggled = False
                 if show_guide:
                     if not self._caption_visible:
-                        self.guide_frame.pack(fill="x", pady=(4, 0))
+                        self.guide_frame.pack(fill="x")
                         self._caption_visible = True
                         caption_toggled = True
                     self._render_karaoke_guide(
